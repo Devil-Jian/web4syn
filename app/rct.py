@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import volume_pack
 from app.h5_source import describe, encode, patient_files, render, render_batch, resolve_h5
 
 router = APIRouter(prefix="/api/rct", tags=["three-arm-study"])
@@ -109,6 +110,7 @@ def initialize():
             pack_filename TEXT NOT NULL UNIQUE,
             center TEXT NOT NULL,
             depth INTEGER NOT NULL,
+            fixed_arm TEXT CHECK(fixed_arm IN ('NCCT','AI','REAL')),
             created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS rct_tasks (
@@ -174,6 +176,9 @@ def initialize():
             c.execute("ALTER TABLE rct_results ADD COLUMN lesion_nature TEXT")
         if "diagnostic_confidence" not in result_columns:
             c.execute("ALTER TABLE rct_results ADD COLUMN diagnostic_confidence INTEGER")
+        patient_columns={row["name"] for row in c.execute("PRAGMA table_info(rct_patients)")}
+        if "fixed_arm" not in patient_columns:
+            c.execute("ALTER TABLE rct_patients ADD COLUMN fixed_arm TEXT")
         # Preserve existing accounts and migrate the registration status in place.
         columns={row["name"] for row in c.execute("PRAGMA table_info(rct_users)")}
         if "registration_status" not in columns:
@@ -712,8 +717,53 @@ def import_patients(payload: PatientImport, user=Depends(admin)):
 
 
 def allocation_plan(patients, doctors, seed):
-    """Balance each center across arms, keep exact global arm totals, and balance doctors."""
+    """Balance each center across arms, keep exact global arm totals, and balance doctors.
+
+    When patients carry a pre-stratified `fixed_arm` (from arm_manifest.csv),
+    preserve each patient's exact arm and randomize/balance only doctor assignment
+    and per-doctor presentation order.
+    """
     rng = random.Random(seed)
+    fixed_arms = [p.get("fixed_arm") for p in patients]
+    has_fixed = any(a is not None for a in fixed_arms)
+    if has_fixed:
+        if not all(a in ARMS for a in fixed_arms):
+            raise ValueError("All patients must have valid fixed_arm when manifest grouping is active")
+        by_arm = defaultdict(list)
+        for p in patients:
+            by_arm[p["fixed_arm"]].append(p)
+        for bucket in by_arm.values():
+            rng.shuffle(bucket)
+        arm_keys = list(ARMS)
+        rng.shuffle(arm_keys)
+        order = []
+        while any(by_arm.values()):
+            for arm in arm_keys:
+                if by_arm[arm]:
+                    order.append(by_arm[arm].pop())
+        reader_counts = Counter()
+        reader_arm = defaultdict(Counter)
+        per_reader = defaultdict(list)
+        arm_totals = Counter()
+        for patient in order:
+            arm = patient["fixed_arm"]
+            arm_totals[arm] += 1
+            choices = list(doctors)
+            rng.shuffle(choices)
+            person = min(choices, key=lambda r: (
+                reader_arm[r["id"]][arm], reader_counts[r["id"]]))
+            reader_counts[person["id"]] += 1
+            reader_arm[person["id"]][arm] += 1
+            per_reader[person["id"]].append((patient["id"], person["id"], arm))
+        now = int(time.time())
+        results = []
+        for reader_id in sorted(per_reader):
+            items = per_reader[reader_id]
+            rng.shuffle(items)
+            for idx, (pid, rid, arm) in enumerate(items):
+                results.append((pid, rid, arm, "CASE-" + secrets.token_hex(5).upper(), idx, now))
+        return results, {arm: arm_totals.get(arm, 0) for arm in ARMS}
+
     n = len(patients)
     base, extra = divmod(n, 3)
     targets = {arm: base + (i >= len(ARMS) - extra) for i, arm in enumerate(ARMS)}
@@ -760,7 +810,7 @@ def randomize(payload: RandomizationRequest, user=Depends(admin)):
         require_draft(c)
         if c.execute("SELECT 1 FROM rct_tasks LIMIT 1").fetchone():
             raise HTTPException(409, "Randomization is immutable and already exists")
-        patients = [dict(x) for x in c.execute("SELECT id,center FROM rct_patients ORDER BY id")]
+        patients = [dict(x) for x in c.execute("SELECT id,center,fixed_arm FROM rct_patients ORDER BY id")]
         doctors = [dict(x) for x in c.execute(
             "SELECT id,level FROM rct_users WHERE role='reader' AND enabled=1 ORDER BY id")]
         # Auto-indexed datasets require an explicitly frozen cohort.
@@ -900,6 +950,84 @@ def task_detail(task_id: int, user=Depends(reader)):
         phases = ["NCCT"] if task["arm"] == "NCCT" else ["NCCT", "AP", "PVP", "DP"]
         return {"id": task["id"], "public_code": task["public_code"],
                 "depth": task["depth"], "phases": phases, "status": "opened"}
+
+
+def _stream_file(path: Path, chunk_size: int = 262144):
+    with open(path, "rb") as f:
+        while chunk := f.read(chunk_size):
+            yield chunk
+
+
+@router.get("/tasks/{task_id}/volume")
+def image_volume(task_id: int, user=Depends(reader)):
+    """Stream the pre-packed arm-specific .w4v volume (center-out WebP q=90).
+
+    Performs zero HDF5 reads or image encoding on the request path. Returns 404
+    when pre-packed volumes are unavailable so clients fall back to batch mode.
+    """
+    with database() as c:
+        task = owned_task(c, task_id, user)
+        if task["status"] != "opened":
+            raise HTTPException(403, "Open assigned task before viewing images")
+        filename = task["pack_filename"]
+        arm = task["arm"]
+        depth = task["depth"]
+    try:
+        w4v_path = volume_pack.resolve_w4v(filename)
+    except FileNotFoundError:
+        raise HTTPException(404, "Pre-packed volume unavailable")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)[:120])
+    try:
+        volume_pack.validate_w4v_for_arm(w4v_path, arm, expected_depth=depth)
+        file_size = w4v_path.stat().st_size
+    except (ValueError, OSError) as exc:
+        raise HTTPException(422, f"Invalid volume pack: {str(exc)[:120]}")
+    return StreamingResponse(
+        _stream_file(w4v_path),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Length": str(file_size),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/tasks/{task_id}/volume/slice/{z}")
+def image_volume_slice(task_id: int, z: int, user=Depends(reader)):
+    """Urgent seek endpoint reading one slice (1-4 phases) directly by byte offset from .w4v."""
+    with database() as c:
+        task = owned_task(c, task_id, user)
+        if task["status"] != "opened":
+            raise HTTPException(403, "Open assigned task before viewing images")
+        if not 0 <= z < task["depth"]:
+            raise HTTPException(404, "Image not in assigned task")
+        filename = task["pack_filename"]
+        arm = task["arm"]
+    try:
+        w4v_path = volume_pack.resolve_w4v(filename)
+    except FileNotFoundError:
+        raise HTTPException(404, "Pre-packed volume unavailable")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)[:120])
+    try:
+        mime, frames = volume_pack.read_slice_frames(w4v_path, arm, z)
+    except (ValueError, IndexError, OSError) as exc:
+        raise HTTPException(422, f"Unable to read volume slice: {str(exc)[:120]}")
+    manifest = {"version": 1, "mime": mime, "images": []}
+    offset = 0
+    chunks = []
+    for phase, zz, raw in frames:
+        manifest["images"].append({"phase": phase, "z": zz, "offset": offset, "length": len(raw)})
+        offset += len(raw)
+        chunks.append(raw)
+    header = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    return Response(
+        struct.pack("<I", len(header)) + header + b"".join(chunks),
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.get("/tasks/{task_id}/images/batch")

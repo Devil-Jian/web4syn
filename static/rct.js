@@ -498,9 +498,27 @@ const viewer={
   shown:null,frame:null,prefetchTimer:null,wheel:0,wheelFrame:null,
   wheelAt:0,sliceEpoch:0,direction:1,
   abortController:new AbortController(),
+  volumeAvailable:true,volumeState:"idle",volumeLoadedSlices:0,
+  volumeSliceWaiters:new Map(),urgentSlices:new Map(),
   batchAvailable:true,batchStarted:new Set(),batchQueue:[],batchActive:0,
   singleStarted:new Set(),singleQueue:[],singleActive:0
 };
+function wakeSliceWaiters(z){
+  const list=viewer.volumeSliceWaiters.get(z);
+  if(!list)return;
+  viewer.volumeSliceWaiters.delete(z);
+  for(const fn of list)fn();
+}
+function wakeAllSliceWaiters(){
+  for(const list of viewer.volumeSliceWaiters.values())for(const fn of list)fn();
+  viewer.volumeSliceWaiters.clear();
+}
+function setVolumeProgress(text,ready=false){
+  const node=el("volume-progress");
+  if(!node)return;
+  node.textContent=text;
+  node.classList.toggle("ready",ready);
+}
 function discardImages(){
   study.generation++;
   viewer.sliceEpoch++;
@@ -511,6 +529,10 @@ function discardImages(){
   clearTimeout(viewer.prefetchTimer);
   viewer.frame=null;viewer.wheelFrame=null;viewer.wheel=0;viewer.shown=null;
   viewer.pending.clear();
+  wakeAllSliceWaiters();
+  viewer.urgentSlices.clear();
+  viewer.volumeAvailable=true;viewer.volumeState="idle";viewer.volumeLoadedSlices=0;
+  setVolumeProgress("",false);
   for(const entry of viewer.cache.values())URL.revokeObjectURL(entry.url);
   viewer.cache.clear();viewer.compressed.clear();
   viewer.batchAvailable=true;
@@ -568,6 +590,7 @@ async function startNext(){
       pane.addEventListener("lostpointercapture",endDrag);
       grid.append(pane);
     });
+    startVolumeStream(task,study.generation);
     await renderImages();
   }catch(err){message(err.message,true);}
 }
@@ -663,6 +686,7 @@ function readBatchEnvelope(buffer,task,start,end){
   const expected=(end-start)*task.phases.length;
   if(header.images.length!==expected)throw Error("Incomplete batch");
   const payloadStart=4+headerLength;
+  const mime=header.mime||"image/png";
   const result=new Map();
   for(const item of header.images){
     if(!task.phases.includes(item.phase)||!Number.isInteger(item.z)
@@ -673,10 +697,143 @@ function readBatchEnvelope(buffer,task,start,end){
     const key=imageKey(item.phase,item.z,task);
     if(result.has(key))throw Error("Duplicate batch image");
     result.set(key,new Blob([buffer.slice(payloadStart+item.offset,
-      payloadStart+item.offset+item.length)],{type:"image/png"}));
+      payloadStart+item.offset+item.length)],{type:mime}));
   }
   if(result.size!==expected)throw Error("Invalid batch count");
   return result;
+}
+function makeStreamReader(reader){
+  const chunks=[];let total=0,headOffset=0;
+  return {
+    async readExact(n){
+      while(total<n){
+        const {value,done}=await reader.read();
+        if(done)throw Error("Truncated volume stream");
+        if(value&&value.byteLength){chunks.push(value);total+=value.byteLength;}
+      }
+      if(chunks.length&&chunks[0].byteLength-headOffset>=n){
+        const first=chunks[0];
+        const out=first.subarray(headOffset,headOffset+n);
+        headOffset+=n;total-=n;
+        if(headOffset===first.byteLength){chunks.shift();headOffset=0;}
+        return out;
+      }
+      const out=new Uint8Array(n);let pos=0;
+      while(pos<n){
+        const first=chunks[0];
+        const avail=first.byteLength-headOffset;
+        const take=Math.min(avail,n-pos);
+        out.set(first.subarray(headOffset,headOffset+take),pos);
+        pos+=take;headOffset+=take;total-=take;
+        if(headOffset===first.byteLength){chunks.shift();headOffset=0;}
+      }
+      return out;
+    }
+  };
+}
+function sliceCached(task,z){
+  return task.phases.every(phase=>{
+    const key=imageKey(phase,z,task);
+    return viewer.cache.has(key)||viewer.compressed.has(key);
+  });
+}
+function waitForStreamSlice(task,z,epoch,timeoutMs=2500){
+  if(sliceCached(task,z)||viewer.volumeState!=="streaming")return Promise.resolve();
+  return new Promise(resolve=>{
+    const done=()=>{clearTimeout(timer);resolve();};
+    const timer=setTimeout(()=>{
+      const list=viewer.volumeSliceWaiters.get(z);
+      if(list){
+        const idx=list.indexOf(done);
+        if(idx>=0)list.splice(idx,1);
+      }
+      resolve();
+    },timeoutMs);
+    if(!viewer.volumeSliceWaiters.has(z))viewer.volumeSliceWaiters.set(z,[]);
+    viewer.volumeSliceWaiters.get(z).push(done);
+    if(epoch!==study.generation||task!==study.task)done();
+  });
+}
+async function fetchUrgentVolumeSlice(task,z,epoch){
+  if(sliceCached(task,z)||!viewer.volumeAvailable)return;
+  if(viewer.urgentSlices.has(z))return viewer.urgentSlices.get(z);
+  const promise=(async()=>{
+    try{
+      const response=await fetch("/api/rct/tasks/"+task.id+"/volume/slice/"+z,{
+        headers:{Authorization:"Bearer "+study.token},
+        cache:"no-store",signal:viewer.abortController.signal
+      });
+      if(!response.ok)return;
+      const items=readBatchEnvelope(await response.arrayBuffer(),task,z,z+1);
+      if(epoch!==study.generation||task!==study.task)return;
+      for(const [key,blob] of items){
+        if(!viewer.compressed.has(key))rememberCompressed(key,blob,task);
+      }
+      wakeSliceWaiters(z);
+    }catch{}
+  })();
+  viewer.urgentSlices.set(z,promise);
+  try{await promise;}
+  finally{if(viewer.urgentSlices.get(z)===promise)viewer.urgentSlices.delete(z);}
+}
+function startVolumeStream(task,epoch){
+  if(!viewer.volumeAvailable)return;
+  viewer.volumeState="streaming";
+  viewer.volumeLoadedSlices=0;
+  setVolumeProgress("缓冲 0/"+task.depth,false);
+  (async()=>{
+    try{
+      const response=await fetch("/api/rct/tasks/"+task.id+"/volume",{
+        headers:{Authorization:"Bearer "+study.token},
+        cache:"no-store",signal:viewer.abortController.signal
+      });
+      if(response.status===404||response.status===405||response.status===501||!response.body){
+        if(epoch!==study.generation||task!==study.task)return;
+        viewer.volumeAvailable=false;viewer.volumeState="fallback";
+        setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
+        return;
+      }
+      if(!response.ok)throw Error("Volume HTTP "+response.status);
+      const stream=makeStreamReader(response.body.getReader());
+      const prefix=await stream.readExact(8);
+      if(prefix[0]!==87||prefix[1]!==52||prefix[2]!==86||prefix[3]!==49)
+        throw Error("Invalid W4V magic");
+      const headerLen=new DataView(prefix.buffer,prefix.byteOffset+4,4).getUint32(0,true);
+      if(headerLen<2||headerLen>16*1024*1024)throw Error("Invalid W4V header");
+      const header=JSON.parse(new TextDecoder().decode(await stream.readExact(headerLen)));
+      if(header.v!==1||header.depth!==task.depth||!Array.isArray(header.phases)
+         ||header.phases.length!==task.phases.length)
+        throw Error("Incompatible W4V header");
+      const mime=header.mime||"image/webp";
+      const sliceCount=new Map();
+      for(const fr of header.frames){
+        const raw=await stream.readExact(fr.l);
+        if(epoch!==study.generation||task!==study.task)return;
+        const phase=header.phases[fr.p];
+        const key=imageKey(phase,fr.z,task);
+        if(!viewer.compressed.has(key))rememberCompressed(key,new Blob([raw],{type:mime}),task);
+        const count=(sliceCount.get(fr.z)||0)+1;
+        sliceCount.set(fr.z,count);
+        if(count===header.phases.length){
+          viewer.volumeLoadedSlices++;
+          const finished=viewer.volumeLoadedSlices>=task.depth;
+          setVolumeProgress(finished?"整卷已就绪":"缓冲 "+viewer.volumeLoadedSlices+"/"+task.depth,finished);
+          wakeSliceWaiters(fr.z);
+          if(Math.abs(fr.z-study.z)<=2){
+            for(const ph of task.phases)cachedSlice(task,ph,fr.z,epoch).catch(()=>{});
+          }
+        }
+      }
+      if(epoch!==study.generation||task!==study.task)return;
+      viewer.volumeState="done";
+      setVolumeProgress("整卷已就绪",true);
+      wakeAllSliceWaiters();
+    }catch(err){
+      if(epoch!==study.generation||task!==study.task||err?.name==="AbortError")return;
+      viewer.volumeAvailable=false;viewer.volumeState="fallback";
+      setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
+    }
+  })();
 }
 function prefetchPriority(task,z){
   const delta=z-study.z;
@@ -708,7 +865,7 @@ function buildPrefetchQueues(task){
   }
 }
 function scheduleCasePrefetch(){
-  if(!study.task)return;
+  if(!study.task||viewer.volumeState==="streaming"||viewer.volumeState==="done")return;
   const epoch=study.generation,task=study.task;
   clearTimeout(viewer.prefetchTimer);
   viewer.prefetchTimer=setTimeout(()=>{
@@ -772,6 +929,14 @@ async function renderImages(){
   el("slice-position").textContent=(z+1)+" / "+task.depth;
   el("slice-prev").disabled=z===0;
   el("slice-next").disabled=z>=task.depth-1;
+  if(!sliceCached(task,z)&&viewer.volumeAvailable&&viewer.volumeState==="streaming"){
+    if(Math.abs(z-Math.floor(task.depth/2))<=1){
+      await waitForStreamSlice(task,z,epoch,2500);
+    }else{
+      await fetchUrgentVolumeSlice(task,z,epoch);
+    }
+    if(epoch!==study.generation||task!==study.task||request!==viewer.sliceEpoch)return;
+  }
   const phaseImages=await Promise.allSettled(task.phases.map(async phase=>({
     phase,item:await cachedSlice(task,phase,z,epoch)
   })));

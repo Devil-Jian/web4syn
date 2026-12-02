@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from app import h5_source
+from app import h5_source, volume_pack
 from app.rct import admin, audit, database, require_draft, study, allocation_plan, ARMS
 
 router = APIRouter(prefix="/api/rct/admin/dataset", tags=["study-dataset"])
@@ -36,6 +36,7 @@ def init_dataset_tables():
             patient_code TEXT NOT NULL,
             center TEXT NOT NULL DEFAULT 'GX',
             depth INTEGER,
+            fixed_arm TEXT,
             label_type TEXT,
             spacing_xyz TEXT,
             file_size INTEGER NOT NULL,
@@ -71,6 +72,9 @@ def init_dataset_tables():
             created_at INTEGER NOT NULL
         );
         """)
+        cols = {row["name"] for row in c.execute("PRAGMA table_info(rct_source_files)")}
+        if "fixed_arm" not in cols:
+            c.execute("ALTER TABLE rct_source_files ADD COLUMN fixed_arm TEXT")
 
 
 init_dataset_tables()
@@ -89,7 +93,7 @@ def _short_attr(attrs, key):
     return str(val)[:120]
 
 
-def _metadata(path):
+def _metadata(path, manifest_arm=None, manifest_active=False):
     """Minimal index metadata only: no pixel reads or image quality checks."""
     try:
         with h5py.File(path, "r") as f:
@@ -106,6 +110,11 @@ def _metadata(path):
                 h5_source._cect_layout(sf["syn_cect"], depth, height, width)
                 if label is None:
                     label = _short_attr(sf.attrs, "label_type")
+        if manifest_active:
+            if manifest_arm is None:
+                return None, label, spacing, "Missing from arm_manifest.csv"
+            w4v_path = volume_pack.resolve_w4v(path.name)
+            volume_pack.validate_w4v_for_arm(w4v_path, manifest_arm, expected_depth=depth)
         return depth, label, spacing, None
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return None, None, None, f"Metadata unreadable: {str(exc)[:120]}"
@@ -124,6 +133,9 @@ def run_scan():
         syn_root = h5_source.SYN_ROOT
         if syn_root is not None and not syn_root.is_dir():
             raise FileNotFoundError(f"Synthetic HDF5 root is missing: {syn_root}")
+        w4v_root = volume_pack.W4V_ROOT
+        arm_map = volume_pack.load_arm_manifest() if (w4v_root is not None and w4v_root.is_dir()) else {}
+        manifest_active = bool(arm_map)
         filenames = h5_source.patient_files()
         discovered = set()
         scanned = 0
@@ -147,28 +159,38 @@ def run_scan():
                     mtime_ns = max(mtime_ns, syn_stat.st_mtime_ns)
                 else:
                     mtime_ns = 0
+            fixed_arm = arm_map.get(filename) if manifest_active else None
+            if manifest_active and w4v_root is not None:
+                w4v_candidate = w4v_root / volume_pack.w4v_filename(filename)
+                if w4v_candidate.is_file() and not w4v_candidate.is_symlink():
+                    w4v_stat = w4v_candidate.stat()
+                    file_size += w4v_stat.st_size
+                    mtime_ns = max(mtime_ns, w4v_stat.st_mtime_ns)
+                else:
+                    mtime_ns = 0
             with database() as c:
-                old = c.execute("SELECT id,file_size,mtime_ns,error FROM rct_source_files WHERE filename=?",
+                old = c.execute("SELECT id,file_size,mtime_ns,error,fixed_arm FROM rct_source_files WHERE filename=?",
                                 (filename,)).fetchone()
-            if old and old["file_size"] == file_size and old["mtime_ns"] == mtime_ns and old["error"] is None:
+            if (old and old["file_size"] == file_size and old["mtime_ns"] == mtime_ns
+                    and old["error"] is None and old["fixed_arm"] == fixed_arm):
                 with database() as c:
                     c.execute("UPDATE rct_source_files SET missing=0,updated_at=? WHERE filename=?", (now, filename))
                 scanned += 1
                 continue
-            depth, label, spacing, error = _metadata(path)
+            depth, label, spacing, error = _metadata(path, manifest_arm=fixed_arm, manifest_active=manifest_active)
             if error:
                 errors += 1
             with database(immediate=True) as c:
                 c.execute("""INSERT INTO rct_source_files
-                  (filename,patient_code,depth,label_type,spacing_xyz,file_size,mtime_ns,
+                  (filename,patient_code,depth,fixed_arm,label_type,spacing_xyz,file_size,mtime_ns,
                    error,first_seen,updated_at)
-                  VALUES(?,?,?,?,?,?,?,?,?,?)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?)
                   ON CONFLICT(filename) DO UPDATE SET
-                   depth=excluded.depth,label_type=excluded.label_type,
+                   depth=excluded.depth,fixed_arm=excluded.fixed_arm,label_type=excluded.label_type,
                    spacing_xyz=excluded.spacing_xyz,file_size=excluded.file_size,
                    mtime_ns=excluded.mtime_ns,error=excluded.error,
                    missing=0,updated_at=excluded.updated_at""",
-                  (filename, code, depth, label, spacing, file_size, mtime_ns,
+                  (filename, code, depth, fixed_arm, label, spacing, file_size, mtime_ns,
                    error, now, now))
             scanned += 1
         # Never delete excluded decisions or already published/frozen study patients.
@@ -224,7 +246,8 @@ def dataset_status(user=Depends(admin)):
         status = study(c)["status"]
     return {"scan": state, "counts": counts, "study_status": status,
             "root": str(h5_source.ROOT),
-            "syn_root": str(h5_source.SYN_ROOT) if h5_source.SYN_ROOT is not None else None}
+            "syn_root": str(h5_source.SYN_ROOT) if h5_source.SYN_ROOT is not None else None,
+            "w4v_root": str(volume_pack.W4V_ROOT) if volume_pack.W4V_ROOT is not None else None}
 
 
 @router.post("/scan")
@@ -299,7 +322,7 @@ def freeze_selected_cohort(c, actor_id):
         raise HTTPException(409, "Study cohort already frozen")
     if c.execute("SELECT 1 FROM rct_tasks LIMIT 1").fetchone():
         raise HTTPException(409, "Cannot change cohort after randomization")
-    selected = c.execute("""SELECT filename,patient_code,center,depth,mtime_ns,file_size
+    selected = c.execute("""SELECT filename,patient_code,center,depth,fixed_arm,mtime_ns,file_size
        FROM rct_source_files WHERE included=1 AND missing=0 AND error IS NULL
        ORDER BY filename""").fetchall()
     if len(selected) < 3:
@@ -329,9 +352,11 @@ def freeze_selected_cohort(c, actor_id):
     now = int(time.time())
     for row in selected:
         c.execute("""INSERT OR IGNORE INTO rct_patients
-                 (patient_code,pack_filename,center,depth,created_at)
-                 VALUES (?,?,?,?,?)""",
-                  (row["patient_code"],row["filename"],row["center"],row["depth"],now))
+                 (patient_code,pack_filename,center,depth,fixed_arm,created_at)
+                 VALUES (?,?,?,?,?,?)""",
+                  (row["patient_code"],row["filename"],row["center"],row["depth"],row["fixed_arm"],now))
+        c.execute("UPDATE rct_patients SET depth=?,fixed_arm=? WHERE patient_code=?",
+                  (row["depth"],row["fixed_arm"],row["patient_code"]))
     digest = hashlib.sha256(json.dumps(
         [(x["filename"],x["mtime_ns"],x["file_size"]) for x in selected],
         separators=(",",":")).encode()).hexdigest()
@@ -402,7 +427,7 @@ def launch_study(user=Depends(admin)):
             freeze_selected_cohort(c,user["id"])
         if not count:
             patients=[dict(x) for x in c.execute(
-                "SELECT id,center FROM rct_patients ORDER BY id")]
+                "SELECT id,center,fixed_arm FROM rct_patients ORDER BY id")]
             doctors=[dict(x) for x in c.execute(
                 "SELECT id,level FROM rct_users WHERE role='reader' AND enabled=1 ORDER BY id")]
             if not 6<=len(doctors)<=9 or len(patients)!=study(c)["target"]:

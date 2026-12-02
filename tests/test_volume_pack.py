@@ -1,0 +1,194 @@
+"""Tests for arm-specific WebP q=90 .w4v pre-packing, fixed_arm allocation, and streaming."""
+import collections
+import csv
+import io
+import json
+import struct
+
+import h5py
+import numpy as np
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app import dataset_manager, h5_source, rct, volume_pack
+
+
+def _make_pair(base_root, syn_root, filename, depth=6, label="恶性",
+               ncct_val=10, real_val=80, syn_val=140):
+    with h5py.File(base_root / filename, "w") as f:
+        f.attrs["label_type"] = label
+        f.attrs["spacing_xyz"] = [0.8, 0.8, 1.0]
+        f.create_dataset("ncct", shape=(depth, 512, 512), dtype="f2", fillvalue=ncct_val)
+        f.create_dataset("real_cect", shape=(depth, 3, 512, 512), dtype="f2", fillvalue=real_val)
+        f.create_dataset("syn_cect", shape=(depth, 3, 512, 512), dtype="f2", fillvalue=-50)
+    with h5py.File(syn_root / filename, "w") as sf:
+        sf.attrs["label_type"] = label
+        sf.create_dataset("syn_cect", shape=(depth, 3, 512, 512), dtype="f2", fillvalue=syn_val)
+        sf.create_dataset("pred_spatial_gate", shape=(depth, 512, 512), dtype="u1")
+
+
+def test_build_and_verify_w4v_arms_center_out_and_blinding(tmp_path, monkeypatch):
+    base_root = tmp_path / "base"
+    syn_root = tmp_path / "syn"
+    w4v_root = tmp_path / "w4v"
+    base_root.mkdir()
+    syn_root.mkdir()
+    w4v_root.mkdir()
+    monkeypatch.setattr(h5_source, "ROOT", base_root.resolve())
+    monkeypatch.setattr(h5_source, "SYN_ROOT", syn_root.resolve())
+    monkeypatch.setattr(volume_pack, "W4V_ROOT", w4v_root.resolve())
+
+    for arm, name in [("NCCT", "P001.h5"), ("REAL", "P002.h5"), ("AI", "P003.h5")]:
+        _make_pair(base_root, syn_root, name, depth=6)
+        out = w4v_root / volume_pack.w4v_filename(name)
+        info = volume_pack.build_w4v(name, arm, out, quality=90)
+        assert info["depth"] == 6
+        assert info["phases"] == (1 if arm == "NCCT" else 4)
+        verified = volume_pack.verify_w4v(out, expected_arm=arm, expected_depth=6)
+        assert verified == info
+
+        header, payload_offset = volume_pack.read_header(out)
+        header_text = json.dumps(header)
+        assert name[:-3] not in header_text
+        assert "REAL" not in header_text and "AI" not in header_text
+        # Center-out slice order: mid=3 -> [3, 4, 2, 5, 1, 0]
+        seen_z = []
+        for fr in header["frames"]:
+            if not seen_z or seen_z[-1] != fr["z"]:
+                seen_z.append(fr["z"])
+        assert seen_z == [3, 4, 2, 5, 1, 0]
+
+        mime, frames = volume_pack.read_slice_frames(out, arm, 0)
+        assert mime == "image/webp"
+        assert len(frames) == (1 if arm == "NCCT" else 4)
+        for ph, z, raw in frames:
+            assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+            with Image.open(io.BytesIO(raw)) as img:
+                assert img.size == (512, 512)
+                px = img.convert("L").getpixel((10, 10))
+                if ph == "NCCT":
+                    expected = int(np.uint8(np.clip((10 + 160) * 255.0 / 400.0, 0, 255)))
+                elif arm == "REAL":
+                    expected = int(np.uint8(np.clip((80 + 160) * 255.0 / 400.0, 0, 255)))
+                else:
+                    expected = int(np.uint8(np.clip((140 + 160) * 255.0 / 400.0, 0, 255)))
+                assert abs(px - expected) <= 2
+
+    # Arm mismatch must be rejected
+    with pytest.raises(ValueError, match="phases mismatch"):
+        volume_pack.validate_w4v_for_arm(w4v_root / "P001.w4v", "AI")
+
+
+def test_fixed_arm_allocation_preserves_arms_and_balances_doctors():
+    arms = ["NCCT"] * 526 + ["AI"] * 526 + ["REAL"] * 525
+    patients = [{"id": i + 1, "center": "GX", "fixed_arm": a} for i, a in enumerate(arms)]
+    doctors = [{"id": i + 1, "level": ("junior", "intermediate", "senior")[i % 3]} for i in range(9)]
+    plan, counts = rct.allocation_plan(patients, doctors, "fixed-arm-seed")
+    assert len(plan) == 1577
+    assert counts == {"NCCT": 526, "AI": 526, "REAL": 525}
+    assigned_by_pid = {t[0]: t[2] for t in plan}
+    assert all(assigned_by_pid[p["id"]] == p["fixed_arm"] for p in patients)
+    workloads = collections.Counter(t[1] for t in plan)
+    assert max(workloads.values()) - min(workloads.values()) <= 1
+    for d in doctors:
+        d_arms = collections.Counter(t[2] for t in plan if t[1] == d["id"])
+        assert max(d_arms.values()) - min(d_arms.values()) <= 1
+
+
+def test_end_to_end_manifest_scan_launch_and_volume_streaming(tmp_path, monkeypatch):
+    base_root = tmp_path / "base"
+    syn_root = tmp_path / "syn"
+    w4v_root = tmp_path / "w4v"
+    for d in (base_root, syn_root, w4v_root):
+        d.mkdir()
+    monkeypatch.setattr(rct, "DATABASE", tmp_path / "rct.sqlite")
+    monkeypatch.setattr(h5_source, "ROOT", base_root.resolve())
+    monkeypatch.setattr(h5_source, "SYN_ROOT", syn_root.resolve())
+    monkeypatch.setattr(volume_pack, "W4V_ROOT", w4v_root.resolve())
+    monkeypatch.setenv("WEB4SYN_RCT_ADMIN_PASSWORD", "volume-test-admin-password")
+    rct.initialize()
+    dataset_manager.init_dataset_tables()
+
+    # Build 6 valid paired cases across all 3 arms + 1 missing w4v
+    manifest_rows = []
+    for i in range(6):
+        arm = ("NCCT", "AI", "REAL")[i % 3]
+        fn = f"CASE{i:02d}.h5"
+        _make_pair(base_root, syn_root, fn, depth=5, label=("恶性", "良性", "正常")[i % 3])
+        volume_pack.build_w4v(fn, arm, w4v_root / volume_pack.w4v_filename(fn), quality=90)
+        manifest_rows.append({"patient_code": fn[:-3], "pack_filename": fn, "arm": arm, "depth": 5})
+    _make_pair(base_root, syn_root, "UNPACKED.h5", depth=5, label="正常")
+    manifest_rows.append({"patient_code": "UNPACKED", "pack_filename": "UNPACKED.h5", "arm": "NCCT", "depth": 5})
+
+    with (w4v_root / "arm_manifest.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["patient_code", "pack_filename", "arm", "depth"])
+        writer.writeheader()
+        writer.writerows(manifest_rows)
+
+    app = FastAPI()
+    app.include_router(rct.router)
+    app.include_router(dataset_manager.router)
+    with TestClient(app) as client:
+        admin_tok = client.post("/api/rct/auth/login", json={
+            "username": "admin", "password": "volume-test-admin-password"
+        }).json()["token"]
+        admin_h = {"Authorization": "Bearer " + admin_tok}
+
+        assert dataset_manager.run_scan()
+        st = client.get("/api/rct/admin/dataset/status", headers=admin_h).json()
+        assert st["counts"]["included"] == 6
+        assert st["counts"]["unreadable"] == 1
+
+        for i in range(6):
+            assert client.post("/api/rct/admin/readers", headers=admin_h, json={
+                "username": f"Doc{i}", "display_name": f"Doctor {i}",
+                "level": "senior", "password": "doc-password-123"
+            }).status_code == 200
+        launched = client.post("/api/rct/admin/dataset/launch", headers=admin_h)
+        assert launched.status_code == 200, launched.text
+        assert launched.json()["arms"] == {"NCCT": 2, "AI": 2, "REAL": 2}
+
+        # Verify manifest arms were preserved exactly on rct_tasks
+        expected_arms = {r["pack_filename"]: r["arm"] for r in manifest_rows[:6]}
+        with rct.database() as c:
+            rows = c.execute("""SELECT p.pack_filename, t.arm FROM rct_tasks t
+                                JOIN rct_patients p ON p.id=t.patient_id""").fetchall()
+        assert {r["pack_filename"]: r["arm"] for r in rows} == expected_arms
+
+        # Reader opens their task and streams full volume + urgent slice seek
+        r0_tok = client.post("/api/rct/auth/login", json={"username": "Doc0", "password": "doc-password-123"}).json()["token"]
+        r1_tok = client.post("/api/rct/auth/login", json={"username": "Doc1", "password": "doc-password-123"}).json()["token"]
+        r0_h = {"Authorization": "Bearer " + r0_tok}
+        r1_h = {"Authorization": "Bearer " + r1_tok}
+
+        task_id = client.get("/api/rct/tasks/next", headers=r0_h).json()["task"]["id"]
+        assert client.get(f"/api/rct/tasks/{task_id}/volume", headers=r0_h).status_code == 403
+        assert client.get(f"/api/rct/tasks/{task_id}/volume").status_code == 401
+
+        detail = client.get(f"/api/rct/tasks/{task_id}", headers=r0_h).json()
+        assert client.get(f"/api/rct/tasks/{task_id}/volume", headers=r1_h).status_code == 404
+
+        vol = client.get(f"/api/rct/tasks/{task_id}/volume", headers=r0_h)
+        assert vol.status_code == 200
+        assert vol.headers["cache-control"] == "private, no-store"
+        assert int(vol.headers["content-length"]) == len(vol.content)
+        assert vol.content[:4] == b"W4V1"
+        hlen = struct.unpack_from("<I", vol.content, 4)[0]
+        hdr = json.loads(vol.content[8:8 + hlen])
+        assert hdr["phases"] == detail["phases"]
+        assert hdr["depth"] == detail["depth"] == 5
+        assert hdr["mime"] == "image/webp"
+
+        # Urgent slice seek endpoint
+        sl = client.get(f"/api/rct/tasks/{task_id}/volume/slice/0", headers=r0_h)
+        assert sl.status_code == 200
+        mlen = struct.unpack_from("<I", sl.content, 0)[0]
+        man = json.loads(sl.content[4:4 + mlen])
+        assert man["mime"] == "image/webp"
+        assert [x["phase"] for x in man["images"]] == detail["phases"]
+        for item in man["images"]:
+            off = 4 + mlen + item["offset"]
+            assert sl.content[off:off + 4] == b"RIFF"
+        assert client.get(f"/api/rct/tasks/{task_id}/volume/slice/99", headers=r0_h).status_code == 404

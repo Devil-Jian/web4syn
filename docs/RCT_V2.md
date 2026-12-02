@@ -161,7 +161,37 @@ Tests use synthetic HDF5 stubs with temporary SQLite, not clinical packs. Before
 These require a separate clinical/production implementation and protocol review. Current reader timing is opening-to-submit on server plus an optional client duration; background/inactive-time adjustment remains future work.
 
 
-## Remote reading performance: per-CASE progressive prefetch
+## Remote reading performance: pre-packed arm-specific whole-volume streaming (`.w4v`)
+
+For remote reading over bandwidth-constrained links (e.g. Cloudflare Tunnel),
+volumes can be pre-packed per assigned arm into `/dataset/RCTs/data_w4v_isb_v4`
+(mounted read-only at `/packs_w4v`, configured via `WEB4SYN_W4V_PACKS_ROOT`):
+
+- Each `<patient>.w4v` stores ONLY the authorized phases for that patient's
+  stratified arm (`NCCT`: 1 phase; `AI`: `NCCT` + ISB v4 `syn_cect`; `REAL`:
+  `NCCT` + `real_cect`), pre-windowed to `[-160, 240]` HU and encoded as
+  `WebP quality=90` in center-out slice order (`z_mid, z_mid±1, ...`).
+- `arm_manifest.csv` under `/packs_w4v` fixes each patient's stratified arm;
+  at launch, `allocation_plan` preserves `fixed_arm` and randomizes/balances
+  only doctor assignments and per-doctor task order.
+- `GET /api/rct/tasks/{task_id}/volume` streams the `.w4v` file directly off
+  disk with zero runtime HDF5 I/O or image encoding. The browser parses the
+  `W4V1` stream incrementally via `ReadableStream`, rendering the center slice
+  from the first ~90 KB while caching the rest of the volume in memory.
+- `GET /api/rct/tasks/{task_id}/volume/slice/{z}` provides byte-offset urgent
+  seek if a reader jumps ahead of the active stream. When `/packs_w4v` is not
+  configured, the viewer falls back automatically to `/images/batch`.
+
+Pre-packing CLI:
+
+    python3 scripts/prepack_w4v.py \
+      --manifest /dataset/RCTs/data_w4v_isb_v4/arm_manifest.csv \
+      --packs-root /dataset/RCTs/data_h5_v2_full_liver \
+      --syn-root /dataset/RCTs/data_h5_isb_v4 \
+      --output-dir /dataset/RCTs/data_w4v_isb_v4 \
+      --workers 16 --quality 90
+
+## Remote reading performance: per-CASE progressive prefetch (HDF5 fallback)
 
 The reader viewer downloads the requested z/phase immediately, then prefetches
 the surrounding ~20 slices before loading the rest of the current CASE.
