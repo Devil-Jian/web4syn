@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>评阅系统</title>
-  <link rel="stylesheet" href="/static/rct.css?v=12">
+  <link rel="stylesheet" href="/static/rct.css?v=13">
 </head>
 <body>
 <header class="topbar">
@@ -148,7 +148,7 @@
     <section id="reading" hidden>
       <div class="reading-head">
         <strong id="case-number">CASE-</strong>
-        <span class="reading-timer">评阅时间 <strong id="reading-elapsed">00:00</strong></span>
+        <span class="reading-timer"><span id="timer-badge" class="timer-badge" hidden></span>评阅时间 <strong id="reading-elapsed">00:00</strong></span>
       </div>
       <div class="reading-layout">
         <div class="image-panel">
@@ -159,8 +159,31 @@
             <button type="button" id="slice-next" class="slice-nav" aria-label="下一张切片" title="下一张">&gt;</button>
             <span class="volume-progress" id="volume-progress"></span>
           </div>
+          <div id="preload-backdrop" class="preload-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="preload-title">
+            <div class="preload-window">
+              <div class="preload-head">
+                <div class="preload-title-wrap">
+                  <span id="preload-spinner" class="preload-spinner"></span>
+                  <h3 id="preload-title" class="preload-title">正在预加载影像</h3>
+                </div>
+                <span id="preload-case" class="preload-case">CASE-</span>
+              </div>
+              <p id="preload-sub" class="preload-sub">中心层就绪后自动进入阅片，其余外围切片在后台持续缓冲。</p>
+              <div class="preload-bar-track" aria-label="预加载进度"><div id="preload-bar" class="preload-bar-fill"></div></div>
+              <div id="slice-map" class="slice-map" aria-hidden="true"></div>
+              <div class="preload-metrics">
+                <div class="preload-metric"><span>切片进度</span><strong id="preload-slices">0 / 0 层</strong></div>
+                <div class="preload-metric"><span>已传输</span><strong id="preload-bytes">0.0 MB</strong></div>
+                <div class="preload-metric"><span>速率 / 预计</span><strong id="preload-speed">--</strong></div>
+              </div>
+              <div class="preload-foot">
+                <div id="preload-note" class="preload-note">加载期间不计入阅片时长</div>
+                <div class="preload-actions"><button type="button" id="preload-retry" hidden>重新加载</button></div>
+              </div>
+            </div>
+          </div>
         </div>
-        <aside class="diagnosis card">
+        <aside id="diagnosis-card" class="diagnosis card">
           <h2>临床诊断评价</h2>
           <form id="diagnosis-form" class="stack">
             <fieldset><legend>1 · 是否存在肝脏病灶</legend><div class="choices"><label><input type="radio" name="lesion_visible" value="yes" required> 存在</label><label><input type="radio" name="lesion_visible" value="no"> 不存在</label><label><input type="radio" name="lesion_visible" value="unsure"> 不确定</label></div></fieldset>
@@ -199,5 +222,5 @@
   </section>
   <div id="notification" role="status" aria-live="polite"></div>
 </main>
-<script src="/static/rct.js?v=23" defer></script>
+<script src="/static/rct.js?v=24" defer></script>
 </body></html>
