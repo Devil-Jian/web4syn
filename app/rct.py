@@ -230,6 +230,15 @@ class ReaderPasswordReset(BaseModel):
     admin_password: str = Field(min_length=1)
 
 
+class PlaceholderSlotsRequest(BaseModel):
+    target_total: int = Field(default=9, ge=6, le=9)
+
+
+class SlotTransferRequest(BaseModel):
+    target_reader_id: int
+    remove_source: bool = True
+
+
 class PatientRow(BaseModel):
     patient_code: str
     pack_filename: str
@@ -583,11 +592,77 @@ def list_readers(user=Depends(admin)):
     with database() as c:
         rows = c.execute("""SELECT u.id,u.username,u.display_name,u.level,u.enabled,u.registration_status,
                 COUNT(t.id) AS assigned,
+                SUM(CASE WHEN t.status='opened' THEN 1 ELSE 0 END) AS opened,
                 SUM(CASE WHEN t.status='submitted' THEN 1 ELSE 0 END) AS completed
                 FROM rct_users u LEFT JOIN rct_tasks t ON t.reader_id=u.id
                 WHERE u.role='reader'
                 GROUP BY u.id ORDER BY u.id""").fetchall()
-    return [{**dict(r), "completed": r["completed"] or 0} for r in rows]
+    return [{**dict(r), "opened": r["opened"] or 0, "completed": r["completed"] or 0} for r in rows]
+
+
+@router.post("/admin/readers/placeholders")
+def create_placeholder_slots(payload: PlaceholderSlotsRequest, user=Depends(admin)):
+    """Create unassigned placeholder reader accounts to pre-allocate 6-9 balanced task slots."""
+    with database(immediate=True) as c:
+        require_draft(c)
+        if c.execute("SELECT 1 FROM rct_tasks LIMIT 1").fetchone():
+            raise HTTPException(409, "Tasks already randomized")
+        active = c.execute("SELECT COUNT(*) FROM rct_users WHERE role='reader' AND enabled=1").fetchone()[0]
+        needed = payload.target_total - active
+        if needed <= 0:
+            return {"ok": True, "created": [], "active": active}
+        existing = {r["username"] for r in c.execute("SELECT username FROM rct_users")}
+        created = []
+        idx = 1
+        while len(created) < needed:
+            uname = f"slot{idx:02d}"
+            idx += 1
+            if uname in existing:
+                continue
+            existing.add(uname)
+            # High-entropy random password prevents unintended login into unclaimed slots.
+            pw = secrets.token_urlsafe(18)
+            c.execute("""INSERT INTO rct_users
+                         (username,password_hash,role,display_name,level,enabled,registration_status)
+                         VALUES(?,?,'reader',?,NULL,1,'approved')""",
+                      (uname, password_hash(pw), f"预留槽位 {idx - 1:02d}"))
+            created.append(uname)
+        audit(c, user["id"], "placeholder_slots_created", {"created": created})
+    return {"ok": True, "created": created, "active": active + len(created)}
+
+
+@router.post("/admin/readers/{source_id}/transfer")
+def transfer_untouched_slot(source_id: int, payload: SlotTransferRequest, user=Depends(admin)):
+    """Reassign an untouched pre-allocated slot (0 opened/submitted tasks) to a real doctor."""
+    if source_id == payload.target_reader_id:
+        raise HTTPException(422, "Source and target reader must differ")
+    with database(immediate=True) as c:
+        if study(c)["status"] == "locked":
+            raise HTTPException(409, "Study is locked")
+        source = require_managed_reader(c, source_id)
+        target = require_managed_reader(c, payload.target_reader_id)
+        if not target["enabled"]:
+            raise HTTPException(409, "Target reader account is disabled")
+        if reader_has_assignments(c, payload.target_reader_id):
+            raise HTTPException(409, "目标医生已有分配任务，不能重复移交")
+        total = c.execute("SELECT COUNT(*) FROM rct_tasks WHERE reader_id=?", (source_id,)).fetchone()[0]
+        if total == 0:
+            raise HTTPException(409, "该账号没有可移交的任务")
+        started = c.execute(
+            "SELECT COUNT(*) FROM rct_tasks WHERE reader_id=? AND status!='assigned'", (source_id,)
+        ).fetchone()[0]
+        if started > 0:
+            raise HTTPException(409, "该账号已有已打开或已完成的阅片任务，禁止移交")
+        c.execute("UPDATE rct_tasks SET reader_id=? WHERE reader_id=?", (payload.target_reader_id, source_id))
+        c.execute("DELETE FROM rct_sessions WHERE user_id=?", (source_id,))
+        if payload.remove_source:
+            c.execute("DELETE FROM rct_users WHERE id=? AND role='reader'", (source_id,))
+        audit(c, user["id"], "slot_transferred", {
+            "from_id": source_id, "from_username": source["username"],
+            "to_id": payload.target_reader_id, "to_username": target["username"],
+            "tasks": total, "removed_source": payload.remove_source,
+        })
+    return {"ok": True, "moved": total, "from": source["username"], "to": target["username"]}
 
 
 def require_managed_reader(c, reader_id):
@@ -626,9 +701,10 @@ def update_reader(reader_id: int, payload: ReaderUpdate, user=Depends(admin)):
         raise HTTPException(422, "Display name required")
     with database(immediate=True) as c:
         old = require_managed_reader(c, reader_id)
-        # Once randomized, reader experience grades are part of the study design.
+        # Once a reader has assigned tasks or study is locked, their grade is fixed.
+        # Unassigned newly registered doctors may have their grade filled in before receiving a slot.
         if payload.level != old["level"] and (reader_has_assignments(c, reader_id)
-                                             or study(c)["status"] != "draft"):
+                                             or study(c)["status"] == "locked"):
             raise HTTPException(409, "Reader grade cannot change after randomization")
         c.execute("UPDATE rct_users SET display_name=?,level=? WHERE id=?",
                   (name, payload.level, reader_id))

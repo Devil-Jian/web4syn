@@ -503,3 +503,58 @@ def test_diagnostic_confidence_required_and_bounded_across_all_branches(client):
         {"submission_key":secrets.token_hex(20),"lesion_visible":"no","diagnostic_confidence":6},
     ]:
         assert client.post(f"/api/rct/tasks/{task['id']}/submit",headers=doctor,json=bad).status_code==422
+
+
+def test_prepublish_nine_slots_preserve_early_reader_and_transfer_untouched_slots(client):
+    administrator=auth(client,"admin","change-this-in-production-12345")
+    assert client.put("/api/rct/admin/study",headers=administrator,json={"target":18}).status_code==200
+    assert client.post("/api/rct/admin/readers",headers=administrator,json={
+        "username":"dr_one","display_name":"Doctor One","level":"senior","password":"doctor1-password"
+    }).status_code==200
+    filled=client.post("/api/rct/admin/readers/placeholders",headers=administrator,json={"target_total":9})
+    assert filled.status_code==200,filled.text
+    assert len(filled.json()["created"])==8 and filled.json()["active"]==9
+    cases=[{"patient_code":f"SL{i:03d}","pack_filename":f"SL{i:03d}.h5","center":"GX"} for i in range(18)]
+    assert client.post("/api/rct/admin/patients/import",headers=administrator,json={"patients":cases}).status_code==200
+    assert client.post("/api/rct/admin/randomize",headers=administrator,json={"seed":"nine-slots"}).status_code==200
+    assert client.post("/api/rct/admin/publish",headers=administrator).status_code==200
+
+    # Doctor 1 completes one case immediately; their progress is preserved permanently.
+    dr1=auth(client,"dr_one","doctor1-password")
+    first=client.get("/api/rct/tasks/next",headers=dr1).json()["task"]
+    assert client.get(f"/api/rct/tasks/{first['id']}",headers=dr1).status_code==200
+    assert client.post(f"/api/rct/tasks/{first['id']}/submit",headers=dr1,json={
+        "submission_key":secrets.token_hex(20),"lesion_visible":"no","diagnostic_confidence":5
+    }).status_code==200
+
+    # Doctor 2 self-registers later during the published round, gets grade set, receives an untouched slot.
+    assert client.post("/api/rct/auth/register",json={
+        "username":"dr_two","display_name":"Doctor Two","password":"doctor2-password"
+    }).status_code==201
+    readers=client.get("/api/rct/admin/readers",headers=administrator).json()
+    dr1_row=next(r for r in readers if r["username"]=="dr_one")
+    dr2_row=next(r for r in readers if r["username"]=="dr_two")
+    slot_row=next(r for r in readers if r["username"].startswith("slot"))
+    assert dr1_row["completed"]==1 and slot_row["assigned"]==2 and slot_row["opened"]==0
+
+    assert client.patch(f"/api/rct/admin/readers/{dr2_row['id']}",headers=administrator,json={
+        "display_name":"Doctor Two","level":"intermediate"
+    }).status_code==200
+    # Cannot transfer a slot that already has opened/submitted readings.
+    assert client.post(f"/api/rct/admin/readers/{dr1_row['id']}/transfer",headers=administrator,json={
+        "target_reader_id":dr2_row["id"],"remove_source":True
+    }).status_code==409
+
+    # Transfer untouched placeholder slot cleanly to Doctor 2.
+    moved=client.post(f"/api/rct/admin/readers/{slot_row['id']}/transfer",headers=administrator,json={
+        "target_reader_id":dr2_row["id"],"remove_source":True
+    })
+    assert moved.status_code==200,moved.text
+    assert moved.json()["moved"]==2 and moved.json()["to"]=="dr_two"
+
+    # Doctor 2 immediately sees their 2 tasks; Doctor 1's completed result is untouched.
+    dr2=auth(client,"dr_two","doctor2-password")
+    assert client.get("/api/rct/tasks/summary",headers=dr2).json()=={"total":2,"completed":0,"remaining":2}
+    assert client.get("/api/rct/tasks/summary",headers=dr1).json()=={"total":2,"completed":1,"remaining":1}
+    remaining_usernames={r["username"] for r in client.get("/api/rct/admin/readers",headers=administrator).json()}
+    assert slot_row["username"] not in remaining_usernames and "dr_two" in remaining_usernames

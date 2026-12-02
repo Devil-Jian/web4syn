@@ -48,15 +48,25 @@
       </article>
       <article class="card">
         <h2>① 用户账号管理</h2>
-        <p class="hint">可直接添加医生账号、编辑、重置密码或删除。已有阅片任务的账号不能删除。</p>
+        <p class="hint">可直接添加医生账号、补齐 9 人预留槽位后提前发布；后续医生注册或新建账号后，将未开始的预留槽位一键移交即可，已阅片医生的结果永久保留。</p>
         <form id="reader-form" class="stack compact">
           <label>登录账号 <input name="username" autocomplete="off" pattern="[A-Za-z0-9_-]+" required></label>
           <label>姓名/代号 <input name="display_name" required></label>
           <label>资历 <select name="level"><option value="junior">初级</option><option value="intermediate">中级</option><option value="senior">高级</option></select></label>
           <label>临时密码（≥6位） <input name="password" type="password" minlength="6" autocomplete="new-password" required></label>
-          <button>添加账号</button>
+          <div class="actions"><button>添加账号</button><button type="button" id="fill-slots-button" class="quiet">补齐至 9 人预留槽位</button></div>
         </form>
         <div class="data-list" id="reader-list"></div>
+        <div id="reader-transfer-panel" class="reader-editor" hidden>
+          <h3 id="reader-transfer-title">移交预留槽位任务</h3>
+          <form id="reader-transfer-form" class="stack compact">
+            <label>移交给医生（仅显示已启用且尚未分配任务的账号）
+              <select name="target_reader_id" required></select>
+            </label>
+            <div class="actions"><button type="submit">确认移交并清理空槽位</button><button class="quiet" type="button" id="reader-transfer-cancel">取消</button></div>
+          </form>
+          <p class="hint">仅允许移交 0 打开、0 提交的槽位。移交后目标医生即可立即登录开始阅片，其他医生已有结果完全不受影响。</p>
+        </div>
         <div id="reader-edit-panel" class="reader-editor" hidden>
           <h3 id="reader-edit-title">编辑医生</h3>
           <form id="reader-edit-form" class="stack compact">
@@ -222,5 +232,5 @@
   </section>
   <div id="notification" role="status" aria-live="polite"></div>
 </main>
-<script src="/static/rct.js?v=26" defer></script>
+<script src="/static/rct.js?v=27" defer></script>
 </body></html>

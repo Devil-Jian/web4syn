@@ -93,14 +93,22 @@ function smallTable(rows, columns) {
     const td=document.createElement("td");td.textContent=String(row[key]??"—");tr.append(td);
   });body.append(tr);});table.append(body);return table;
 }
-const readersUI={current:null,mode:null};
+const readersUI={current:null,mode:null,all:[]};
 function closeReaderEditors(){
   visible("reader-edit-panel",false);
   visible("reader-password-panel",false);
+  visible("reader-transfer-panel",false);
   el("reader-password-form").reset();
   readersUI.current=null;readersUI.mode=null;
 }
 function renderReaderManager(doctors,info){
+  readersUI.all=doctors;
+  const fillBtn=el("fill-slots-button");
+  if(fillBtn){
+    const activeCount=doctors.filter(d=>d.enabled).length;
+    fillBtn.hidden=info.status!=="draft"||info.tasks>0||activeCount>=9;
+    fillBtn.textContent="补齐至 9 人预留槽位（还差 "+(Math.max(0,9-activeCount))+" 个）";
+  }
   const table=document.createElement("table");table.className="simple-table reader-table";
   const head=document.createElement("thead");const tr=document.createElement("tr");
   ["账号","姓名/代号","资历","状态","任务","完成","账户操作"].forEach(label=>{
@@ -122,12 +130,33 @@ function renderReaderManager(doctors,info){
       const form=el("reader-edit-form");
       form.elements.display_name.value=doctor.display_name;
       form.elements.level.value=doctor.level||"";
-      // The grade is study protocol metadata and is fixed after assignments exist.
-      form.elements.level.disabled=info.status!=="draft"||info.tasks>0;
+      // Grade is locked once assigned or study locked; unassigned self-registered doctors can still set grade.
+      form.elements.level.disabled=info.status==="locked"||doctor.assigned>0;
       el("reader-edit-title").textContent="编辑医生 · "+doctor.username;
       visible("reader-edit-panel",true);
     };
     actions.append(edit);
+    if(doctor.assigned>0&&!doctor.opened&&!doctor.completed&&info.status!=="locked"){
+      const transfer=document.createElement("button");transfer.type="button";transfer.className="quiet";
+      transfer.textContent="移交任务";
+      transfer.onclick=()=>{
+        const candidates=readersUI.all.filter(d=>d.id!==doctor.id&&d.enabled&&d.assigned===0);
+        if(!candidates.length){
+          message("暂无可接收任务的空医生账号：请先让医生自助注册或在上方添加账号",true);return;
+        }
+        closeReaderEditors();readersUI.current=doctor;readersUI.mode="transfer";
+        const sel=el("reader-transfer-form").elements.target_reader_id;
+        sel.replaceChildren(...candidates.map(c=>{
+          const opt=document.createElement("option");
+          opt.value=String(c.id);
+          opt.textContent=c.display_name+" ("+c.username+")";
+          return opt;
+        }));
+        el("reader-transfer-title").textContent="移交任务 · "+doctor.username+"（"+doctor.assigned+" 例）";
+        visible("reader-transfer-panel",true);
+      };
+      actions.append(transfer);
+    }
     const pw=document.createElement("button");pw.type="button";pw.className="quiet";
     pw.textContent="重置密码";pw.onclick=()=>{
       closeReaderEditors();readersUI.current=doctor;readersUI.mode="password";
@@ -168,6 +197,28 @@ function renderReaderManager(doctors,info){
 }
 el("reader-edit-cancel").onclick=closeReaderEditors;
 el("reader-password-cancel").onclick=closeReaderEditors;
+el("reader-transfer-cancel").onclick=closeReaderEditors;
+el("fill-slots-button").onclick=async()=>{
+  if(!confirm("自动创建预留槽位账号补齐至 9 名医生，以便立即按 9 人均衡发布任务？"))return;
+  try{
+    const res=await api("/admin/readers/placeholders",{method:"POST",body:{target_total:9}});
+    await refreshAdmin();
+    message(res.created.length?"已创建 "+res.created.length+" 个预留槽位（共 "+res.active+" 人），现在可以直接发布任务":"已满 9 人，无需补充");
+  }catch(err){message(err.message,true);}
+};
+el("reader-transfer-form").onsubmit=async e=>{
+  e.preventDefault();const doctor=readersUI.current;
+  if(!doctor||readersUI.mode!=="transfer")return;
+  const targetId=Number(e.currentTarget.elements.target_reader_id.value);
+  if(!confirm("确认将 "+doctor.username+" 的 "+doctor.assigned+" 例未开始任务移交给所选医生，并删除空槽位 "+doctor.username+"？"))return;
+  try{
+    const res=await api("/admin/readers/"+doctor.id+"/transfer",{
+      method:"POST",body:{target_reader_id:targetId,remove_source:true}
+    });
+    closeReaderEditors();await refreshAdmin();
+    message("已将 "+res.moved+" 例任务移交给 "+res.to);
+  }catch(err){message(err.message,true);}
+};
 el("reader-edit-form").onsubmit=async e=>{
   e.preventDefault();const doctor=readersUI.current;
   if(!doctor||readersUI.mode!=="edit")return;
