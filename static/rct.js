@@ -889,13 +889,22 @@ function startVolumeStream(task,epoch){
         headers:{Authorization:"Bearer "+study.token},
         cache:"no-store",signal:viewer.abortController.signal
       });
-      if(response.status===404||response.status===405||response.status===501||!response.body){
+      if(response.status===401){
+        if(epoch!==study.generation||task!==study.task)return;
+        study.token=null;sessionStorage.removeItem("rct-token");discardImages();showLogin();
+        return;
+      }
+      if(response.status===404||response.status===405||response.status===422||response.status===501||!response.body){
         if(epoch!==study.generation||task!==study.task)return;
         viewer.volumeAvailable=false;viewer.volumeState="fallback";
         setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
         return;
       }
-      if(!response.ok)throw Error("HTTP "+response.status);
+      if(!response.ok){
+        let detail="HTTP "+response.status;
+        try{const body=await response.json();if(body?.detail)detail+=": "+body.detail;}catch{}
+        throw Error(detail);
+      }
       viewer.preloadTotalBytes=Number(response.headers.get("Content-Length")||0);
       const stream=makeStreamReader(response.body.getReader(),n=>{
         if(epoch===study.generation&&task===study.task)viewer.preloadBytes+=n;
@@ -1070,6 +1079,12 @@ async function renderImages(){
   if(epoch!==study.generation||task!==study.task||request!==viewer.sliceEpoch)return;
   const failed=phaseImages.find(p=>p.status!=="fulfilled"||!p.value.item);
   if(failed){
+    if(!viewer.preloadEntered){
+      const reason=failed.status==="rejected"?(failed.reason?.message||"切片加载失败"):"切片加载失败";
+      viewer.volumeState="error";
+      showPreloadError(reason);
+      return;
+    }
     message("切片加载失败，保留上一帧。请稍后重试。",true);
     scheduleCasePrefetch();
     return;

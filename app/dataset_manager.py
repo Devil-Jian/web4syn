@@ -350,13 +350,15 @@ def freeze_selected_cohort(c, actor_id):
         if removed:
             audit(c,actor_id,"draft_patients_excluded_on_freeze",{"count":len(removed)})
     now = int(time.time())
+    arm_map = volume_pack.load_arm_manifest() if volume_pack.W4V_ROOT is not None else {}
     for row in selected:
+        fixed_arm = row["fixed_arm"] or arm_map.get(row["filename"])
         c.execute("""INSERT OR IGNORE INTO rct_patients
                  (patient_code,pack_filename,center,depth,fixed_arm,created_at)
                  VALUES (?,?,?,?,?,?)""",
-                  (row["patient_code"],row["filename"],row["center"],row["depth"],row["fixed_arm"],now))
+                  (row["patient_code"],row["filename"],row["center"],row["depth"],fixed_arm,now))
         c.execute("UPDATE rct_patients SET depth=?,fixed_arm=? WHERE patient_code=?",
-                  (row["depth"],row["fixed_arm"],row["patient_code"]))
+                  (row["depth"],fixed_arm,row["patient_code"]))
     digest = hashlib.sha256(json.dumps(
         [(x["filename"],x["mtime_ns"],x["file_size"]) for x in selected],
         separators=(",",":")).encode()).hexdigest()
