@@ -51,6 +51,7 @@ el("registration-form").onsubmit=async event=>{
 };
 function showLogin() {
   study.user=null;
+  clearPrefetchPool();
   stopReadingTimer();
   toggleRegistration(false);
   visible("login-section",true); visible("admin-section",false);visible("reader-section",false);
@@ -78,7 +79,7 @@ el("login-form").onsubmit=async event=>{
 };
 el("logout").onclick=async()=>{
   try {if(study.token)await api("/auth/logout",{method:"POST"});} catch {}
-  study.token=null;sessionStorage.removeItem("rct-token");discardImages();showLogin();
+  study.token=null;sessionStorage.removeItem("rct-token");clearPrefetchPool();discardImages();showLogin();
 };
 
 function smallTable(rows, columns) {
@@ -572,6 +573,45 @@ function updatePreloadProgress(task){
   }
   paintSliceMap(viewer.volumeLoadedSlices,task.depth);
 }
+const PREFETCH_NEXT_CASES=2;
+const prefetchPool=new Map();
+let prefetchPumpActive=false;
+let prefetchPumpEpoch=0;
+function clearPrefetchPool(){
+  prefetchPumpEpoch++;
+  prefetchPumpActive=false;
+  for(const entry of prefetchPool.values()){
+    entry.abortController.abort();
+    entry.blobs.clear();
+  }
+  prefetchPool.clear();
+}
+function updateVolumeStatusBar(task=study.task){
+  if(!task||task!==study.task)return;
+  if(viewer.volumeState==="streaming"){
+    setVolumeProgress("后台缓冲 "+viewer.volumeLoadedSlices+"/"+task.depth,false);
+    return;
+  }
+  if(viewer.volumeState!=="done"){
+    setVolumeProgress("",false);
+    return;
+  }
+  let readyCount=0,activePct=null;
+  for(const entry of prefetchPool.values()){
+    if(entry.state==="done")readyCount++;
+    else if(entry.state==="streaming"&&activePct===null){
+      activePct=Math.min(99,Math.round((entry.loadedSlices/Math.max(1,entry.task.depth))*100));
+    }
+  }
+  if(activePct!==null){
+    const prefix=readyCount>0?("已预载下 "+readyCount+" 例 · "):"";
+    setVolumeProgress("本例就绪 · "+prefix+"预载下例 "+activePct+"%",false);
+  }else if(readyCount>0){
+    setVolumeProgress("本例就绪 · 已预载下 "+readyCount+" 例",true);
+  }else{
+    setVolumeProgress("整卷已就绪",true);
+  }
+}
 function enterReadingWorkspace(task){
   if(viewer.preloadEntered)return;
   viewer.preloadEntered=true;viewer.preloadOpen=false;
@@ -580,9 +620,7 @@ function enterReadingWorkspace(task){
   visible("timer-badge",false);
   study.startTime=Date.now();
   startReadingTimer();
-  if(viewer.volumeState==="streaming"){
-    setVolumeProgress("后台缓冲 "+viewer.volumeLoadedSlices+"/"+task.depth,false);
-  }
+  updateVolumeStatusBar(task);
 }
 function showPreloadError(detail){
   if(!viewer.preloadOpen)return;
@@ -645,13 +683,16 @@ async function startNext(){
       el("reader-idle-message").textContent="当前没有待评阅任务。";await refreshReader();return;}
     discardImages();
     const task=await api("/tasks/"+response.task.id);
+    const prefetched=prefetchPool.get(task.id)||null;
+    if(prefetched)prefetchPool.delete(task.id);
     study.task=task;study.z=Math.floor(task.depth/2);study.lo=-160;study.hi=240;
     study.startTime=0;
     stopReadingTimer();
     el("case-number").textContent=task.public_code;
     el("diagnosis-form").reset();syncDiagnosisFields();
     visible("reading",true);visible("reader-idle",false);
-    openPreloadWindow(task);
+    const preReady=prefetched&&prefetched.loadedSlices>=preloadTargetFor(task.depth);
+    if(!preReady)openPreloadWindow(task);
     const grid=el("phase-grid");grid.replaceChildren();
     task.phases.forEach(phase=>{
       const pane=document.createElement("div");pane.className="phase";
@@ -687,7 +728,11 @@ async function startNext(){
       pane.addEventListener("lostpointercapture",endDrag);
       grid.append(pane);
     });
-    startVolumeStream(task,study.generation);
+    if(prefetched){
+      adoptPrefetchedVolume(prefetched,task,study.generation);
+    }else{
+      startVolumeStream(task,study.generation);
+    }
     await renderImages();
   }catch(err){message(err.message,true);}
 }
@@ -876,28 +921,29 @@ async function fetchUrgentVolumeSlice(task,z,epoch){
   try{await promise;}
   finally{if(viewer.urgentSlices.get(z)===promise)viewer.urgentSlices.delete(z);}
 }
-function startVolumeStream(task,epoch){
-  if(!viewer.volumeAvailable)return;
-  viewer.volumeState="streaming";
-  viewer.volumeLoadedSlices=0;
-  viewer.preloadBytes=0;
-  viewer.preloadStartAt=performance.now();
-  setVolumeProgress("后台缓冲 0/"+task.depth,false);
+function createVolumeEntry(task){
+  return {
+    task,state:"streaming",loadedSlices:0,bytes:0,totalBytes:0,
+    blobs:new Map(),abortController:new AbortController(),
+    onSlice:null,onDone:null,onFallback:null,onError:null,onUnauthorized:null
+  };
+}
+function streamW4VInto(entry,url){
+  const task=entry.task;
   (async()=>{
     try{
-      const response=await fetch("/api/rct/tasks/"+task.id+"/volume",{
+      const response=await fetch(url,{
         headers:{Authorization:"Bearer "+study.token},
-        cache:"no-store",signal:viewer.abortController.signal
+        cache:"no-store",signal:entry.abortController.signal
       });
       if(response.status===401){
-        if(epoch!==study.generation||task!==study.task)return;
-        study.token=null;sessionStorage.removeItem("rct-token");discardImages();showLogin();
+        entry.state="error";
+        if(entry.onUnauthorized)entry.onUnauthorized();
         return;
       }
       if(response.status===404||response.status===405||response.status===422||response.status===501||!response.body){
-        if(epoch!==study.generation||task!==study.task)return;
-        viewer.volumeAvailable=false;viewer.volumeState="fallback";
-        setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
+        entry.state="fallback";
+        if(entry.onFallback)entry.onFallback();
         return;
       }
       if(!response.ok){
@@ -905,10 +951,8 @@ function startVolumeStream(task,epoch){
         try{const body=await response.json();if(body?.detail)detail+=": "+body.detail;}catch{}
         throw Error(detail);
       }
-      viewer.preloadTotalBytes=Number(response.headers.get("Content-Length")||0);
-      const stream=makeStreamReader(response.body.getReader(),n=>{
-        if(epoch===study.generation&&task===study.task)viewer.preloadBytes+=n;
-      });
+      entry.totalBytes=Number(response.headers.get("Content-Length")||0);
+      const stream=makeStreamReader(response.body.getReader(),n=>{entry.bytes+=n;});
       const prefix=await stream.readExact(8);
       if(prefix[0]!==87||prefix[1]!==52||prefix[2]!==86||prefix[3]!==49)
         throw Error("Invalid W4V magic");
@@ -922,45 +966,155 @@ function startVolumeStream(task,epoch){
       const sliceCount=new Map();
       for(const fr of header.frames){
         const raw=await stream.readExact(fr.l);
-        if(epoch!==study.generation||task!==study.task)return;
+        if(entry.abortController.signal.aborted)return;
         const phase=header.phases[fr.p];
-        const key=imageKey(phase,fr.z,task);
-        if(!viewer.compressed.has(key))rememberCompressed(key,new Blob([raw],{type:mime}),task);
+        entry.blobs.set(phase+"|"+fr.z,new Blob([raw],{type:mime}));
         const count=(sliceCount.get(fr.z)||0)+1;
         sliceCount.set(fr.z,count);
         if(count===header.phases.length){
-          viewer.volumeLoadedSlices++;
-          const finished=viewer.volumeLoadedSlices>=task.depth;
-          updatePreloadProgress(task);
-          if(viewer.preloadEntered){
-            setVolumeProgress(finished?"整卷已就绪":"后台缓冲 "+viewer.volumeLoadedSlices+"/"+task.depth,finished);
-          }
-          wakeSliceWaiters(fr.z);
-          if(Math.abs(fr.z-study.z)<=2){
-            for(const ph of task.phases)cachedSlice(task,ph,fr.z,epoch).catch(()=>{});
-          }
-          if(!viewer.preloadEntered&&viewer.volumeLoadedSlices>=viewer.preloadTargetSlices){
-            enterReadingWorkspace(task);
-          }
+          entry.loadedSlices++;
+          if(entry.onSlice)entry.onSlice(fr.z,header.phases);
         }
       }
-      if(epoch!==study.generation||task!==study.task)return;
-      viewer.volumeState="done";
-      if(!viewer.preloadEntered)enterReadingWorkspace(task);
-      setVolumeProgress("整卷已就绪",true);
-      wakeAllSliceWaiters();
+      if(entry.abortController.signal.aborted)return;
+      entry.state="done";
+      if(entry.onDone)entry.onDone();
     }catch(err){
-      if(epoch!==study.generation||task!==study.task||err?.name==="AbortError")return;
-      if(!viewer.preloadEntered){
-        viewer.volumeState="error";
-        wakeAllSliceWaiters();
-        showPreloadError(err.message||"网络错误");
-        return;
-      }
-      viewer.volumeAvailable=false;viewer.volumeState="fallback";
-      setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
+      if(entry.abortController.signal.aborted||err?.name==="AbortError")return;
+      entry.state="error";
+      if(entry.onError)entry.onError(err);
     }
   })();
+}
+function bindActiveVolumeEntry(entry,task,epoch){
+  viewer.abortController.signal.addEventListener("abort",()=>entry.abortController.abort(),{once:true});
+  const syncSlice=(z,phases)=>{
+    if(epoch!==study.generation||task!==study.task)return;
+    for(const phase of phases){
+      const blob=entry.blobs.get(phase+"|"+z);
+      const key=imageKey(phase,z,task);
+      if(blob&&!viewer.compressed.has(key))rememberCompressed(key,blob,task);
+    }
+    viewer.volumeLoadedSlices=entry.loadedSlices;
+    viewer.preloadBytes=entry.bytes;
+    viewer.preloadTotalBytes=entry.totalBytes;
+    updatePreloadProgress(task);
+    if(viewer.preloadEntered)updateVolumeStatusBar(task);
+    wakeSliceWaiters(z);
+    if(Math.abs(z-study.z)<=2){
+      for(const ph of task.phases)cachedSlice(task,ph,z,epoch).catch(()=>{});
+    }
+    if(!viewer.preloadEntered&&viewer.volumeLoadedSlices>=viewer.preloadTargetSlices){
+      enterReadingWorkspace(task);
+    }
+  };
+  entry.onSlice=syncSlice;
+  entry.onUnauthorized=()=>{
+    if(epoch!==study.generation||task!==study.task)return;
+    study.token=null;sessionStorage.removeItem("rct-token");clearPrefetchPool();discardImages();showLogin();
+  };
+  entry.onFallback=()=>{
+    if(epoch!==study.generation||task!==study.task)return;
+    viewer.volumeAvailable=false;viewer.volumeState="fallback";
+    setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
+  };
+  entry.onDone=()=>{
+    if(epoch!==study.generation||task!==study.task)return;
+    viewer.volumeLoadedSlices=entry.loadedSlices;
+    viewer.preloadBytes=entry.bytes;
+    viewer.preloadTotalBytes=entry.totalBytes;
+    viewer.volumeState="done";
+    if(!viewer.preloadEntered)enterReadingWorkspace(task);
+    updateVolumeStatusBar(task);
+    wakeAllSliceWaiters();
+    pumpUpcomingPrefetch();
+  };
+  entry.onError=err=>{
+    if(epoch!==study.generation||task!==study.task)return;
+    if(!viewer.preloadEntered){
+      viewer.volumeState="error";
+      wakeAllSliceWaiters();
+      showPreloadError(err.message||"网络错误");
+      return;
+    }
+    viewer.volumeAvailable=false;viewer.volumeState="fallback";
+    setVolumeProgress("",false);wakeAllSliceWaiters();scheduleCasePrefetch();
+  };
+}
+function adoptPrefetchedVolume(entry,task,epoch){
+  // Adopt blobs already downloaded while the physician was reading the previous case.
+  prefetchPumpEpoch++;
+  prefetchPumpActive=false;
+  viewer.volumeAvailable=true;
+  viewer.volumeLoadedSlices=entry.loadedSlices;
+  viewer.preloadBytes=entry.bytes;
+  viewer.preloadTotalBytes=entry.totalBytes;
+  viewer.preloadTargetSlices=preloadTargetFor(task.depth);
+  for(const [pz,blob] of entry.blobs){
+    const sep=pz.indexOf("|");
+    const key=imageKey(pz.slice(0,sep),Number(pz.slice(sep+1)),task);
+    if(!viewer.compressed.has(key))rememberCompressed(key,blob,task);
+  }
+  if(entry.state==="done"){
+    viewer.volumeState="done";
+    enterReadingWorkspace(task);
+    updateVolumeStatusBar(task);
+    pumpUpcomingPrefetch();
+    return;
+  }
+  if(entry.state==="streaming"){
+    viewer.volumeState="streaming";
+    bindActiveVolumeEntry(entry,task,epoch);
+    if(entry.loadedSlices>=viewer.preloadTargetSlices){
+      enterReadingWorkspace(task);
+    }else{
+      updatePreloadProgress(task);
+    }
+    return;
+  }
+  startVolumeStream(task,epoch);
+}
+function startVolumeStream(task,epoch){
+  if(!viewer.volumeAvailable)return;
+  viewer.volumeState="streaming";
+  viewer.volumeLoadedSlices=0;
+  viewer.preloadBytes=0;
+  viewer.preloadStartAt=performance.now();
+  updateVolumeStatusBar(task);
+  const entry=createVolumeEntry(task);
+  bindActiveVolumeEntry(entry,task,epoch);
+  streamW4VInto(entry,"/api/rct/tasks/"+task.id+"/volume");
+}
+async function pumpUpcomingPrefetch(){
+  if(prefetchPumpActive||!study.task||viewer.volumeState!=="done"||!study.token)return;
+  const runEpoch=++prefetchPumpEpoch;
+  prefetchPumpActive=true;
+  try{
+    const data=await api("/tasks/upcoming?limit="+PREFETCH_NEXT_CASES);
+    if(runEpoch!==prefetchPumpEpoch||!study.task||viewer.volumeState!=="done")return;
+    const upcoming=data.tasks||[];
+    const keepIds=new Set(upcoming.map(t=>t.id));
+    for(const [id,entry] of prefetchPool){
+      if(!keepIds.has(id)){entry.abortController.abort();entry.blobs.clear();prefetchPool.delete(id);}
+    }
+    for(const nextTask of upcoming){
+      if(runEpoch!==prefetchPumpEpoch||!study.task||viewer.volumeState!=="done")return;
+      const existing=prefetchPool.get(nextTask.id);
+      if(existing&&(existing.state==="done"||existing.state==="streaming"))continue;
+      const entry=createVolumeEntry(nextTask);
+      prefetchPool.set(nextTask.id,entry);
+      await new Promise(resolve=>{
+        entry.onSlice=()=>updateVolumeStatusBar();
+        entry.onDone=()=>{updateVolumeStatusBar();resolve();};
+        entry.onFallback=()=>{prefetchPool.delete(nextTask.id);updateVolumeStatusBar();resolve();};
+        entry.onError=()=>{prefetchPool.delete(nextTask.id);updateVolumeStatusBar();resolve();};
+        entry.onUnauthorized=()=>{prefetchPool.delete(nextTask.id);resolve();};
+        streamW4VInto(entry,"/api/rct/tasks/"+nextTask.id+"/volume?prefetch=1");
+      });
+    }
+    updateVolumeStatusBar();
+  }catch{}
+  finally{if(runEpoch===prefetchPumpEpoch)prefetchPumpActive=false;}
 }
 el("preload-retry").onclick=()=>{
   if(!study.task)return;

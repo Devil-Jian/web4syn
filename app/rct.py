@@ -937,6 +937,32 @@ def next_task(user=Depends(reader)):
     return {"task": dict(item) if item else None}
 
 
+@router.get("/tasks/upcoming")
+def upcoming_tasks(limit: int = 2, user=Depends(reader)):
+    """Return up to 2 upcoming assigned tasks after the active case for background prefetch.
+
+    Does not mark tasks as opened or record opened_at so reading time stays accurate.
+    """
+    limit = min(max(limit, 1), 2)
+    with database() as c:
+        if study(c)["status"] != "published":
+            raise HTTPException(409, "Study not published")
+        rows = c.execute("""SELECT t.id,t.public_code,t.arm,t.status,p.depth
+             FROM rct_tasks t JOIN rct_patients p ON p.id=t.patient_id
+             WHERE t.reader_id=? AND t.status!='submitted'
+             ORDER BY CASE t.status WHEN 'opened' THEN 0 ELSE 1 END,t.sort_order
+             LIMIT ?""", (user["id"], limit + 1)).fetchall()
+    # Skip index 0 (the current active case) and expose only the next upcoming cases.
+    result = []
+    for row in rows[1:]:
+        phases = ["NCCT"] if row["arm"] == "NCCT" else ["NCCT", "AP", "PVP", "DP"]
+        result.append({
+            "id": row["id"], "public_code": row["public_code"],
+            "depth": row["depth"], "phases": phases, "status": row["status"],
+        })
+    return {"tasks": result}
+
+
 @router.get("/tasks/{task_id}")
 def task_detail(task_id: int, user=Depends(reader)):
     with database(immediate=True) as c:
@@ -959,16 +985,27 @@ def _stream_file(path: Path, chunk_size: int = 262144):
 
 
 @router.get("/tasks/{task_id}/volume")
-def image_volume(task_id: int, user=Depends(reader)):
+def image_volume(task_id: int, prefetch: bool = False, user=Depends(reader)):
     """Stream the pre-packed arm-specific .w4v volume (center-out WebP q=90).
 
     Performs zero HDF5 reads or image encoding on the request path. Returns 404
     when pre-packed volumes are unavailable so clients fall back to batch mode.
+    When prefetch=True, allows streaming the reader's next 2 upcoming assigned
+    cases without changing their opened status or opened_at timestamp.
     """
     with database() as c:
         task = owned_task(c, task_id, user)
+        if task["status"] == "submitted":
+            raise HTTPException(403, "Task already submitted")
         if task["status"] != "opened":
-            raise HTTPException(403, "Open assigned task before viewing images")
+            if not prefetch:
+                raise HTTPException(403, "Open assigned task before viewing images")
+            window = [r["id"] for r in c.execute("""SELECT id FROM rct_tasks
+                WHERE reader_id=? AND status!='submitted'
+                ORDER BY CASE status WHEN 'opened' THEN 0 ELSE 1 END,sort_order LIMIT 3""",
+                (user["id"],)).fetchall()]
+            if task_id not in window:
+                raise HTTPException(403, "Task outside upcoming prefetch window")
         filename = task["pack_filename"]
         arm = task["arm"]
         depth = task["depth"]

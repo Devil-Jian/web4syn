@@ -181,6 +181,14 @@ volumes can be pre-packed per assigned arm into `/dataset/RCTs/data_w4v_isb_v4`
 - `GET /api/rct/tasks/{task_id}/volume/slice/{z}` provides byte-offset urgent
   seek if a reader jumps ahead of the active stream. When `/packs_w4v` is not
   configured, the viewer falls back automatically to `/images/batch`.
+- **Upcoming-case sliding prefetch window (2 cases)**: Once the current case
+  finishes streaming (`done`), the browser calls `GET /api/rct/tasks/upcoming?limit=2`
+  and sequentially prefetches the reader's next 2 assigned cases via
+  `GET /api/rct/tasks/{id}/volume?prefetch=1` in the background (strictly
+  bounded server-side to that reader's next 2 unsubmitted tasks, without setting
+  `opened` or `opened_at`). Submitting the current case promotes the already-cached
+  next volume directly into memory for instant 0 ms case switching. All prefetched
+  buffers are purged on logout.
 
 Pre-packing CLI:
 

@@ -192,3 +192,81 @@ def test_end_to_end_manifest_scan_launch_and_volume_streaming(tmp_path, monkeypa
             off = 4 + mlen + item["offset"]
             assert sl.content[off:off + 4] == b"RIFF"
         assert client.get(f"/api/rct/tasks/{task_id}/volume/slice/99", headers=r0_h).status_code == 404
+
+
+def test_upcoming_two_case_prefetch_window_security_and_timing(tmp_path, monkeypatch):
+    base_root = tmp_path / "base"
+    syn_root = tmp_path / "syn"
+    w4v_root = tmp_path / "w4v"
+    for d in (base_root, syn_root, w4v_root):
+        d.mkdir()
+    monkeypatch.setattr(rct, "DATABASE", tmp_path / "rct-prefetch.sqlite")
+    monkeypatch.setattr(h5_source, "ROOT", base_root.resolve())
+    monkeypatch.setattr(h5_source, "SYN_ROOT", syn_root.resolve())
+    monkeypatch.setattr(volume_pack, "W4V_ROOT", w4v_root.resolve())
+    monkeypatch.setenv("WEB4SYN_RCT_ADMIN_PASSWORD", "prefetch-test-admin-password")
+    rct.initialize()
+    dataset_manager.init_dataset_tables()
+
+    # 24 cases across 6 doctors -> 4 cases per doctor (1 active + 2 upcoming + 1 outside window)
+    manifest_rows = []
+    for i in range(24):
+        arm = ("NCCT", "AI", "REAL")[i % 3]
+        fn = f"PF{i:02d}.h5"
+        _make_pair(base_root, syn_root, fn, depth=4)
+        volume_pack.build_w4v(fn, arm, w4v_root / volume_pack.w4v_filename(fn), quality=90)
+        manifest_rows.append({"patient_code": fn[:-3], "pack_filename": fn, "arm": arm, "depth": 4})
+    with (w4v_root / "arm_manifest.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["patient_code", "pack_filename", "arm", "depth"])
+        writer.writeheader()
+        writer.writerows(manifest_rows)
+
+    app = FastAPI()
+    app.include_router(rct.router)
+    app.include_router(dataset_manager.router)
+    with TestClient(app) as client:
+        admin_tok = client.post("/api/rct/auth/login", json={
+            "username": "admin", "password": "prefetch-test-admin-password"
+        }).json()["token"]
+        admin_h = {"Authorization": "Bearer " + admin_tok}
+        assert dataset_manager.run_scan()
+        for i in range(6):
+            assert client.post("/api/rct/admin/readers", headers=admin_h, json={
+                "username": f"PFDoc{i}", "display_name": f"Doctor {i}",
+                "level": "senior", "password": "doc-password-123"
+            }).status_code == 200
+        assert client.post("/api/rct/admin/dataset/launch", headers=admin_h).status_code == 200
+
+        r0_h = {"Authorization": "Bearer " + client.post("/api/rct/auth/login", json={
+            "username": "PFDoc0", "password": "doc-password-123"}).json()["token"]}
+        r1_h = {"Authorization": "Bearer " + client.post("/api/rct/auth/login", json={
+            "username": "PFDoc1", "password": "doc-password-123"}).json()["token"]}
+
+        with rct.database() as c:
+            r0_id = c.execute("SELECT id FROM rct_users WHERE username='PFDoc0'").fetchone()["id"]
+            ordered = [r["id"] for r in c.execute(
+                "SELECT id FROM rct_tasks WHERE reader_id=? ORDER BY sort_order", (r0_id,)).fetchall()]
+        assert len(ordered) == 4
+        active_id, next1_id, next2_id, far_id = ordered
+
+        # Open active case
+        assert client.get(f"/api/rct/tasks/{active_id}", headers=r0_h).status_code == 200
+        upcoming = client.get("/api/rct/tasks/upcoming?limit=2", headers=r0_h).json()["tasks"]
+        assert [t["id"] for t in upcoming] == [next1_id, next2_id]
+
+        # Normal /volume still requires opened; prefetch=1 allows next 2 without opening them
+        assert client.get(f"/api/rct/tasks/{next1_id}/volume", headers=r0_h).status_code == 403
+        pf1 = client.get(f"/api/rct/tasks/{next1_id}/volume?prefetch=1", headers=r0_h)
+        assert pf1.status_code == 200 and pf1.content[:4] == b"W4V1"
+        pf2 = client.get(f"/api/rct/tasks/{next2_id}/volume?prefetch=1", headers=r0_h)
+        assert pf2.status_code == 200 and pf2.content[:4] == b"W4V1"
+
+        # 4th case (outside 2-case upcoming window) and another reader's case are rejected
+        assert client.get(f"/api/rct/tasks/{far_id}/volume?prefetch=1", headers=r0_h).status_code == 403
+        assert client.get(f"/api/rct/tasks/{next1_id}/volume?prefetch=1", headers=r1_h).status_code == 404
+
+        # Prefetched cases remain strictly 'assigned' with opened_at=NULL
+        with rct.database() as c:
+            rows = c.execute("SELECT id,status,opened_at FROM rct_tasks WHERE id IN (?,?)",
+                             (next1_id, next2_id)).fetchall()
+        assert all(r["status"] == "assigned" and r["opened_at"] is None for r in rows)
