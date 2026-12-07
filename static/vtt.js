@@ -93,9 +93,8 @@ function enterApp() {
   } else {
     document.getElementById("readerView").classList.remove("hidden");
     document.getElementById("adminView").classList.add("hidden");
-    const label = currentUser.title
-      ? `${currentUser.display_name} (${currentUser.title})`
-      : currentUser.display_name;
+    const baseName = currentUser.display_name || currentUser.username;
+    const label = currentUser.title ? `${baseName} (${currentUser.title})` : baseName;
     document.getElementById("readerNameBadge").textContent = label;
     loadNextTask();
   }
@@ -228,6 +227,21 @@ function appendTextCell(tr, text, bold = false) {
   tr.appendChild(td);
 }
 
+let editingReader = null;
+
+function openEditUser(r) {
+  editingReader = r;
+  document.getElementById("editUserTitle").textContent = `编辑医生 · ${r.username}`;
+  document.getElementById("editName").value = r.display_name || "";
+  document.getElementById("editTitle").value = r.title || "";
+  document.getElementById("editUserBox").classList.remove("hidden");
+}
+
+function closeEditUser() {
+  editingReader = null;
+  document.getElementById("editUserBox").classList.add("hidden");
+}
+
 async function loadAdmin() {
   const res = await api("/api/vtt/admin/overview");
   const data = await readJsonSafe(res);
@@ -246,15 +260,43 @@ async function loadAdmin() {
     const ts = r.last_submitted_at ? new Date(r.last_submitted_at * 1000).toLocaleString() : "—";
     const tr = document.createElement("tr");
     appendTextCell(tr, r.username, true);
-    appendTextCell(tr, r.display_name);
+    appendTextCell(tr, r.display_name || "—");
     appendTextCell(tr, r.title || "—");
     appendTextCell(tr, `${r.submitted} / ${r.assigned}`);
     appendTextCell(tr, pct);
     appendTextCell(tr, ts);
+    const actTd = document.createElement("td");
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn btn-ghost";
+    editBtn.style.padding = "4px 10px";
+    editBtn.style.fontSize = "12px";
+    editBtn.textContent = "编辑";
+    editBtn.onclick = () => openEditUser(r);
+    actTd.appendChild(editBtn);
+    tr.appendChild(actTd);
     tbody.appendChild(tr);
   });
   document.getElementById("admSubmitted").textContent = `${totSub} / ${totAsg}`;
 }
+
+document.getElementById("editUserForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!editingReader) return;
+  const res = await api(`/api/vtt/admin/users/${editingReader.id}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      display_name: document.getElementById("editName").value.trim(),
+      title: document.getElementById("editTitle").value.trim(),
+    }),
+  });
+  const data = await readJsonSafe(res);
+  document.getElementById("admMsg").textContent = res.ok
+    ? `已更新医生 ${data.username} 的姓名/职称`
+    : `更新失败：${data.detail}`;
+  if (res.ok) closeEditUser();
+  loadAdmin();
+});
 
 async function adminImport() {
   const res = await api("/api/vtt/admin/import", { method: "POST" });

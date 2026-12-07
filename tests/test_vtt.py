@@ -113,3 +113,34 @@ def test_vtt_rejects_path_traversal_on_import(vtt_client):
     admin_h = _login(client, "admin", "vtt-admin-secret-12345")
     res = client.post("/api/vtt/admin/import", headers=admin_h)
     assert res.status_code == 400
+
+
+def test_vtt_create_reader_without_name_and_edit_later(vtt_client):
+    client, _ = vtt_client
+    admin_h = _login(client, "admin", "vtt-admin-secret-12345")
+    assert client.post("/api/vtt/admin/import", headers=admin_h).status_code == 200
+
+    # Create reader with username & password only (empty display_name and title)
+    created = client.post("/api/vtt/admin/users", headers=admin_h, json={
+        "username": "reader_later", "password": "reader-password-123",
+    })
+    assert created.status_code == 200, created.text
+    uid = created.json()["id"]
+    assert client.post("/api/vtt/admin/assign", headers=admin_h).status_code == 200
+
+    # Reader completes a task first, then admin fills in name & title later
+    r_h = _login(client, "reader_later", "reader-password-123")
+    tid = client.get("/api/vtt/tasks/next", headers=r_h).json()["task"]["id"]
+    assert client.post(f"/api/vtt/tasks/{tid}/submit", headers=r_h, json={
+        "submission_key": secrets.token_hex(16), "guessed_source": "real", "quality_score": 5
+    }).status_code == 200
+
+    upd = client.patch(f"/api/vtt/admin/users/{uid}", headers=admin_h, json={
+        "display_name": "王主任", "title": "主任医师"
+    })
+    assert upd.status_code == 200, upd.text
+    ov = client.get("/api/vtt/admin/overview", headers=admin_h).json()
+    row = next(r for r in ov["readers"] if r["id"] == uid)
+    assert row["display_name"] == "王主任" and row["title"] == "主任医师" and row["submitted"] == 1
+    csv_text = client.get("/api/vtt/admin/export.csv", headers=admin_h).text
+    assert "王主任,主任医师" in csv_text

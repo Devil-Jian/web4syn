@@ -3,15 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Web4Syn VTT · 增强 CT 图像质量与真伪盲法评估</title>
-  <link rel="stylesheet" href="/static/vtt.css?v=1" />
+  <title>评阅系统</title>
+  <link rel="stylesheet" href="/static/vtt.css?v=2" />
 </head>
 <body>
   <!-- Login View -->
   <div id="loginView" class="login-wrap">
     <div class="login-card">
-      <h1>增强 CT 图像质量与真实性评估</h1>
-      <p>多中心盲法图灵测试平台（AP | PVP 双期 · WW=400, WL=40）。请使用分配的医生或管理员账号登录。</p>
+      <h1>账号登录</h1>
       <form id="loginForm">
         <div class="field">
           <label for="username">账号</label>
@@ -126,19 +125,28 @@
         <h3>医生阅片进度</h3>
         <table>
           <thead>
-            <tr><th>账号</th><th>姓名</th><th>职称/年资</th><th>已完成 / 分配</th><th>完成率</th><th>最后提交时间</th></tr>
+            <tr><th>账号</th><th>姓名</th><th>职称/年资</th><th>已完成 / 分配</th><th>完成率</th><th>最后提交时间</th><th>操作</th></tr>
           </thead>
           <tbody id="admTableBody"></tbody>
         </table>
+        <div id="editUserBox" class="hidden" style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);">
+          <h4 id="editUserTitle" style="margin:0 0 10px;font-size:14px;">编辑医生信息</h4>
+          <form id="editUserForm" class="form-inline">
+            <input id="editName" placeholder="姓名（可留空）" maxlength="80" />
+            <input id="editTitle" placeholder="职称/年资（可留空）" maxlength="80" />
+            <button class="btn btn-primary" type="submit">保存</button>
+            <button class="btn btn-ghost" type="button" onclick="closeEditUser()">取消</button>
+          </form>
+        </div>
       </div>
 
       <div class="panel-box">
         <h3>新建医生账号</h3>
         <form id="createUserForm" class="form-inline">
-          <input id="newUser" placeholder="账号 (如 reader4)" required />
+          <input id="newUser" placeholder="账号 (如 reader1)" required />
           <input id="newPass" type="password" placeholder="密码 (≥6位)" required />
-          <input id="newName" placeholder="姓名 (如 医生4)" required />
-          <input id="newTitle" placeholder="职称/年资 (如 副主任医师)" />
+          <input id="newName" placeholder="姓名（选填，可后续编辑）" maxlength="80" />
+          <input id="newTitle" placeholder="职称/年资（选填，可后续编辑）" maxlength="80" />
           <button class="btn btn-primary" type="submit">创建医生</button>
         </form>
         <div id="admMsg" style="margin-top:10px;font-size:13px;color:#86efac;"></div>
@@ -146,6 +154,6 @@
     </div>
   </div>
 
-  <script src="/static/vtt.js?v=1"></script>
+  <script src="/static/vtt.js?v=2"></script>
 </body>
 </html>

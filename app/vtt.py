@@ -220,9 +220,14 @@ class LoginPayload(BaseModel):
 class CreateUserPayload(BaseModel):
     username: str
     password: str = Field(min_length=6)
-    display_name: str = Field(min_length=1, max_length=80)
+    display_name: str = Field(default="", max_length=80)
     title: str = Field(default="", max_length=80)
     role: Literal["reader", "admin"] = "reader"
+
+
+class UpdateUserPayload(BaseModel):
+    display_name: str = Field(default="", max_length=80)
+    title: str = Field(default="", max_length=80)
 
 
 class SubmitPayload(BaseModel):
@@ -462,6 +467,25 @@ def admin_create_user(payload: CreateUserPayload, admin: dict = Depends(require_
         )
         audit(c, admin["id"], "create_user", {"username": uname, "role": payload.role})
         return {"ok": True, "id": cur.lastrowid, "username": uname}
+
+
+@router.patch("/admin/users/{user_id}")
+def admin_update_user(user_id: int, payload: UpdateUserPayload, admin: dict = Depends(require_admin)):
+    dname = payload.display_name.strip()
+    title = payload.title.strip()
+    with vtt_db(immediate=True) as c:
+        row = c.execute(
+            "SELECT id, username FROM vtt_users WHERE id=? AND role='reader'",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Reader not found")
+        c.execute(
+            "UPDATE vtt_users SET display_name=?, title=? WHERE id=?",
+            (dname, title, user_id),
+        )
+        audit(c, admin["id"], "update_user", {"user_id": user_id, "username": row["username"]})
+    return {"ok": True, "id": user_id, "username": row["username"], "display_name": dname, "title": title}
 
 
 @router.post("/admin/import")
