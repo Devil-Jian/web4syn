@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.responses import FileResponse, StreamingResponse, Response, JSONResponse
 from app.h5_source import patient_files, describe, encode, render
 from app.rct import router as rct_router
+from app.vtt import router as vtt_router
 from app.dataset_manager import router as dataset_router, start_scan as start_dataset_scan
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -29,6 +30,7 @@ SESSION_TTL = 12 * 3600
 LABELS = {"HCC", "ICC", "MET", "FNH", "HEM", "CYST", "OTHER"}
 app = FastAPI(title="Web4Syn Clinical Study")
 app.include_router(rct_router)
+app.include_router(vtt_router)
 app.include_router(dataset_router)
 
 @app.on_event("startup")
@@ -44,7 +46,7 @@ async def disable_reader_cache(request, call_next):
     if request.url.path.startswith("/api/tasks") and os.getenv("WEB4SYN_ENABLE_LEGACY_DEMO") != "1":
         return JSONResponse({"detail": "Legacy anonymous reader disabled; use /rct"}, status_code=403)
     response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/") or request.url.path.startswith("/api/"):
+    if request.url.path in ("/", "/rct", "/vtt") or request.url.path.startswith("/static/") or request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
         response.headers["Pragma"] = "no-cache"
     return response
@@ -128,6 +130,11 @@ def index():
 @app.get("/rct")
 def rct_index():
     return FileResponse(ROOT / "static" / "rct.html")
+
+
+@app.get("/vtt")
+def vtt_index():
+    return FileResponse(ROOT / "static" / "vtt.html")
 
 
 def import_packs(user):

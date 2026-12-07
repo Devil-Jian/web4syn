@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Web4Syn VTT · 增强 CT 图像质量与真伪盲法评估</title>
+  <link rel="stylesheet" href="/static/vtt.css?v=1" />
+</head>
+<body>
+  <!-- Login View -->
+  <div id="loginView" class="login-wrap">
+    <div class="login-card">
+      <h1>增强 CT 图像质量与真实性评估</h1>
+      <p>多中心盲法图灵测试平台（AP | PVP 双期 · WW=400, WL=40）。请使用分配的医生或管理员账号登录。</p>
+      <form id="loginForm">
+        <div class="field">
+          <label for="username">账号</label>
+          <input id="username" type="text" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="password">密码</label>
+          <input id="password" type="password" autocomplete="current-password" required />
+        </div>
+        <button class="btn btn-primary" style="width:100%;" type="submit">登录</button>
+        <div id="loginErr" class="err"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reader View -->
+  <div id="readerView" class="app-shell hidden">
+    <div class="topbar">
+      <div class="topbar-left">
+        <span class="topbar-title">盲法图像质量与真伪评估（VTT）</span>
+        <span id="caseCodeBadge" class="badge">CASE</span>
+        <span id="progressText" class="badge">0 / —</span>
+        <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <span id="readerNameBadge" class="badge"></span>
+        <button class="btn btn-ghost" onclick="logout()">退出登录</button>
+      </div>
+    </div>
+
+    <div id="readerActive" class="reader-split">
+      <div class="viewport-wrap">
+        <div class="zoom-tools">
+          <button onclick="setZoom(0)">适应窗口</button>
+          <button onclick="setZoom(1)">1.4×</button>
+          <button onclick="setZoom(2)">1.8×</button>
+        </div>
+        <img id="vttImage" alt="Blinded AP|PVP CECT" onclick="cycleZoom()" />
+      </div>
+
+      <aside class="dock">
+        <div class="dock-section">
+          <div class="q-title">1. 图像质量 5 分评价 <span class="req">*</span></div>
+          <div class="q-stack">
+            <button type="button" class="choice-btn choice-full" data-group="quality" data-val="5" onclick="pick('quality',5)"><b>5 分 · 优秀</b><span>结构血管极其锐利，强化自然，无伪影</span></button>
+            <button type="button" class="choice-btn choice-full" data-group="quality" data-val="4" onclick="pick('quality',4)"><b>4 分 · 良好</b><span>清晰自然，极轻微噪声不影响诊断</span></button>
+            <button type="button" class="choice-btn choice-full" data-group="quality" data-val="3" onclick="pick('quality',3)"><b>3 分 · 中等/可诊断</b><span>轻中度伪影或模糊，基本满足诊断</span></button>
+            <button type="button" class="choice-btn choice-full" data-group="quality" data-val="2" onclick="pick('quality',2)"><b>2 分 · 较差</b><span>明显伪影或纹理失真，显著干扰诊断</span></button>
+            <button type="button" class="choice-btn choice-full" data-group="quality" data-val="1" onclick="pick('quality',1)"><b>1 分 · 极差</b><span>严重失真或伪影，无法诊断</span></button>
+          </div>
+        </div>
+
+        <div class="dock-section">
+          <div class="q-title">2. 图像真伪 <span class="req">*</span></div>
+          <div class="q-grid-2">
+            <button type="button" class="choice-btn" data-group="source" data-val="real" onclick="pick('source','real')">真实增强 CT<br><small>Real</small></button>
+            <button type="button" class="choice-btn" data-group="source" data-val="virtual" onclick="pick('source','virtual')">合成增强 CT<br><small>Synthetic</small></button>
+          </div>
+        </div>
+
+        <div class="dock-section">
+          <div class="q-title">3. 判断信心度</div>
+          <div class="q-grid-5">
+            <button type="button" class="choice-btn choice-compact" data-group="conf" data-val="1" onclick="pick('conf',1)"><b>1</b><small>纯猜测</small></button>
+            <button type="button" class="choice-btn choice-compact" data-group="conf" data-val="2" onclick="pick('conf',2)"><b>2</b><small>较不确定</small></button>
+            <button type="button" class="choice-btn choice-compact" data-group="conf" data-val="3" onclick="pick('conf',3)"><b>3</b><small>一般</small></button>
+            <button type="button" class="choice-btn choice-compact" data-group="conf" data-val="4" onclick="pick('conf',4)"><b>4</b><small>较确定</small></button>
+            <button type="button" class="choice-btn choice-compact" data-group="conf" data-val="5" onclick="pick('conf',5)"><b>5</b><small>很确定</small></button>
+          </div>
+        </div>
+
+        <div class="dock-footer">
+          <div id="submitMsg" class="err" style="margin:0 0 8px;"></div>
+          <button id="submitBtn" class="btn btn-primary" style="width:100%;padding:12px;" disabled onclick="submitCurrent()">提交并进入下一例 →</button>
+        </div>
+      </aside>
+    </div>
+
+    <div id="readerDone" class="done-box hidden">
+      <h2 id="readerDoneTitle">全部盲法评估已完成！</h2>
+      <p>感谢您的专业评阅。您的所有评分结果已安全保存并锁定，现在可以关闭页面或退出登录。</p>
+    </div>
+  </div>
+
+  <!-- Admin View -->
+  <div id="adminView" class="app-shell hidden">
+    <div class="topbar">
+      <div class="topbar-left">
+        <span class="topbar-title">Web4Syn VTT · 管理员控制台</span>
+        <span id="adminPackBadge" class="badge"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button class="btn btn-ghost" onclick="loadAdmin()">刷新进度</button>
+        <button class="btn btn-ghost" onclick="logout()">退出登录</button>
+      </div>
+    </div>
+
+    <div class="admin-body">
+      <div class="cards">
+        <div class="card"><div class="lbl">已导入病例数</div><div id="admCases" class="num">0</div></div>
+        <div class="card"><div class="lbl">阅片医生人数</div><div id="admReaders" class="num">0</div></div>
+        <div class="card"><div class="lbl">总完成阅片次数</div><div id="admSubmitted" class="num">0 / 0</div></div>
+      </div>
+
+      <div class="admin-actions">
+        <button class="btn btn-primary" onclick="adminImport()">1. 导入盲法包 (vtt_manifest.json)</button>
+        <button class="btn btn-primary" onclick="adminAssign()">2. 为全部医生生成独立随机分配</button>
+        <button class="btn btn-ghost" onclick="adminExport()">3. 导出评分 CSV (vtt_reviews_export.csv)</button>
+      </div>
+
+      <div class="panel-box">
+        <h3>医生阅片进度</h3>
+        <table>
+          <thead>
+            <tr><th>账号</th><th>姓名</th><th>职称/年资</th><th>已完成 / 分配</th><th>完成率</th><th>最后提交时间</th></tr>
+          </thead>
+          <tbody id="admTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="panel-box">
+        <h3>新建医生账号</h3>
+        <form id="createUserForm" class="form-inline">
+          <input id="newUser" placeholder="账号 (如 reader4)" required />
+          <input id="newPass" type="password" placeholder="密码 (≥6位)" required />
+          <input id="newName" placeholder="姓名 (如 医生4)" required />
+          <input id="newTitle" placeholder="职称/年资 (如 副主任医师)" />
+          <button class="btn btn-primary" type="submit">创建医生</button>
+        </form>
+        <div id="admMsg" style="margin-top:10px;font-size:13px;color:#86efac;"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/vtt.js?v=1"></script>
+</body>
+</html>

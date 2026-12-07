@@ -1,0 +1,309 @@
+const TOKEN_KEY = "web4syn_vtt_token";
+let authToken = sessionStorage.getItem(TOKEN_KEY) || "";
+let currentUser = null;
+let currentTask = null;
+let currentObjectUrl = null;
+let zoomLevel = 0;
+
+let formState = { source: null, quality: null, conf: null };
+
+async function readJsonSafe(res) {
+  try { return await res.json(); } catch (_) { return { detail: `HTTP ${res.status}` }; }
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (authToken) headers["Authorization"] = "Bearer " + authToken;
+  if (opts.body && !(opts.body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, Object.assign({ cache: "no-store" }, opts, { headers }));
+  if (res.status === 401 && path !== "/api/vtt/auth/login") {
+    clearSession();
+    throw new Error("登录已过期，请重新登录");
+  }
+  return res;
+}
+
+function clearSession() {
+  authToken = "";
+  currentUser = null;
+  currentTask = null;
+  if (currentObjectUrl) {
+    URL.revokeObjectURL(currentObjectUrl);
+    currentObjectUrl = null;
+  }
+  const img = document.getElementById("vttImage");
+  if (img) img.removeAttribute("src");
+  sessionStorage.removeItem(TOKEN_KEY);
+  document.getElementById("loginView").classList.remove("hidden");
+  document.getElementById("readerView").classList.add("hidden");
+  document.getElementById("adminView").classList.add("hidden");
+}
+
+async function logout() {
+  try { await api("/api/vtt/auth/logout", { method: "POST" }); } catch (_) {}
+  clearSession();
+}
+
+document.getElementById("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById("loginErr");
+  errEl.textContent = "";
+  const username = document.getElementById("username").value.trim();
+  const password = document.getElementById("password").value;
+  try {
+    const res = await api("/api/vtt/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await readJsonSafe(res);
+    if (!res.ok) {
+      errEl.textContent = data.detail || "登录失败";
+      return;
+    }
+    authToken = data.token;
+    sessionStorage.setItem(TOKEN_KEY, authToken);
+    currentUser = data.user;
+    e.target.reset();
+    enterApp();
+  } catch (err) {
+    errEl.textContent = err.message || "网络错误";
+  }
+});
+
+async function bootstrap() {
+  if (!authToken) return;
+  try {
+    const res = await api("/api/vtt/me");
+    if (!res.ok) { clearSession(); return; }
+    currentUser = await res.json();
+    enterApp();
+  } catch (_) {
+    clearSession();
+  }
+}
+
+function enterApp() {
+  document.getElementById("loginView").classList.add("hidden");
+  if (currentUser.role === "admin") {
+    document.getElementById("adminView").classList.remove("hidden");
+    document.getElementById("readerView").classList.add("hidden");
+    loadAdmin();
+  } else {
+    document.getElementById("readerView").classList.remove("hidden");
+    document.getElementById("adminView").classList.add("hidden");
+    const label = currentUser.title
+      ? `${currentUser.display_name} (${currentUser.title})`
+      : currentUser.display_name;
+    document.getElementById("readerNameBadge").textContent = label;
+    loadNextTask();
+  }
+}
+
+/* -------------------- Reader Flow -------------------- */
+function resetSelection() {
+  formState = { source: null, quality: null, conf: null };
+  document.querySelectorAll(".choice-btn").forEach((b) => {
+    b.classList.remove("active", "active-real", "active-syn");
+  });
+  document.getElementById("submitBtn").disabled = true;
+  document.getElementById("submitMsg").textContent = "";
+}
+
+function pick(group, val) {
+  formState[group] = val;
+  document.querySelectorAll(`.choice-btn[data-group="${group}"]`).forEach((b) => {
+    b.classList.remove("active", "active-real", "active-syn");
+    if (String(b.dataset.val) === String(val)) {
+      if (group === "source") {
+        b.classList.add(val === "real" ? "active-real" : "active-syn");
+      } else {
+        b.classList.add("active");
+      }
+    }
+  });
+  const ready = formState.source !== null && formState.quality !== null;
+  document.getElementById("submitBtn").disabled = !ready;
+}
+
+function setZoom(level) {
+  zoomLevel = level;
+  const img = document.getElementById("vttImage");
+  img.classList.remove("zoom-1", "zoom-2");
+  if (level === 1) img.classList.add("zoom-1");
+  else if (level === 2) img.classList.add("zoom-2");
+}
+
+function cycleZoom() {
+  setZoom((zoomLevel + 1) % 3);
+}
+
+async function loadNextTask() {
+  resetSelection();
+  setZoom(0);
+  const res = await api("/api/vtt/tasks/next");
+  const data = await readJsonSafe(res);
+  if (!res.ok) {
+    document.getElementById("submitMsg").textContent = data.detail || "加载失败";
+    return;
+  }
+
+  const pct = data.total ? Math.round((data.submitted / data.total) * 100) : 0;
+  document.getElementById("progressFill").style.width = `${pct}%`;
+
+  if (data.done || !data.task) {
+    document.getElementById("progressText").textContent = `已完成 ${data.submitted} / ${data.total}`;
+    document.getElementById("caseCodeBadge").textContent = "全部完成";
+    const doneTitle = document.getElementById("readerDoneTitle");
+    if (doneTitle) doneTitle.textContent = data.total ? `全部 ${data.total} 例盲法评估已完成！` : "当前暂无分配任务";
+    document.getElementById("readerActive").classList.add("hidden");
+    document.getElementById("readerDone").classList.remove("hidden");
+    return;
+  }
+
+  currentTask = data.task;
+  document.getElementById("readerActive").classList.remove("hidden");
+  document.getElementById("readerDone").classList.add("hidden");
+  document.getElementById("caseCodeBadge").textContent = `${currentTask.public_code} · ${currentTask.phase}`;
+  document.getElementById("progressText").textContent = `第 ${currentTask.display_order} / ${data.total} 例（已提交 ${data.submitted}）`;
+
+  // Fetch blinded PNG via authenticated header -> ObjectURL (token never in URL)
+  const imgRes = await api(currentTask.image_url);
+  if (!imgRes.ok) {
+    document.getElementById("submitMsg").textContent = "图像加载失败";
+    return;
+  }
+  const blob = await imgRes.blob();
+  if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+  currentObjectUrl = URL.createObjectURL(blob);
+  document.getElementById("vttImage").src = currentObjectUrl;
+}
+
+async function submitCurrent() {
+  if (!currentTask || formState.source === null || formState.quality === null) return;
+  const btn = document.getElementById("submitBtn");
+  btn.disabled = true;
+  document.getElementById("submitMsg").textContent = "";
+  const pendingKey = `vtt_pending_${currentTask.id}`;
+  const freshPayload = {
+    submission_key: `${crypto.randomUUID()}-${Date.now()}`,
+    guessed_source: formState.source,
+    quality_score: Number(formState.quality),
+    confidence: formState.conf !== null ? Number(formState.conf) : null,
+  };
+  let payload = freshPayload;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(pendingKey) || "null");
+    if (saved) payload = saved;
+    sessionStorage.setItem(pendingKey, JSON.stringify(payload));
+    const res = await api(`/api/vtt/tasks/${currentTask.id}/submit`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(res);
+    if (!res.ok) {
+      document.getElementById("submitMsg").textContent = data.detail || "提交失败";
+      btn.disabled = false;
+      return;
+    }
+    sessionStorage.removeItem(pendingKey);
+    await loadNextTask();
+  } catch (err) {
+    document.getElementById("submitMsg").textContent = err.message || "提交异常，请重试";
+    btn.disabled = false;
+  }
+}
+
+/* -------------------- Admin Flow -------------------- */
+function appendTextCell(tr, text, bold = false) {
+  const td = document.createElement("td");
+  if (bold) {
+    const b = document.createElement("b");
+    b.textContent = String(text ?? "—");
+    td.appendChild(b);
+  } else {
+    td.textContent = String(text ?? "—");
+  }
+  tr.appendChild(td);
+}
+
+async function loadAdmin() {
+  const res = await api("/api/vtt/admin/overview");
+  const data = await readJsonSafe(res);
+  if (!res.ok) return;
+  document.getElementById("adminPackBadge").textContent = `盲法包: ${data.pack_dir}`;
+  document.getElementById("admCases").textContent = data.total_cases;
+  document.getElementById("admReaders").textContent = data.readers.length;
+
+  let totSub = 0, totAsg = 0;
+  const tbody = document.getElementById("admTableBody");
+  tbody.replaceChildren();
+  data.readers.forEach((r) => {
+    totSub += r.submitted;
+    totAsg += r.assigned;
+    const pct = r.assigned ? ((r.submitted / r.assigned) * 100).toFixed(1) + "%" : "0%";
+    const ts = r.last_submitted_at ? new Date(r.last_submitted_at * 1000).toLocaleString() : "—";
+    const tr = document.createElement("tr");
+    appendTextCell(tr, r.username, true);
+    appendTextCell(tr, r.display_name);
+    appendTextCell(tr, r.title || "—");
+    appendTextCell(tr, `${r.submitted} / ${r.assigned}`);
+    appendTextCell(tr, pct);
+    appendTextCell(tr, ts);
+    tbody.appendChild(tr);
+  });
+  document.getElementById("admSubmitted").textContent = `${totSub} / ${totAsg}`;
+}
+
+async function adminImport() {
+  const res = await api("/api/vtt/admin/import", { method: "POST" });
+  const data = await readJsonSafe(res);
+  document.getElementById("admMsg").textContent = res.ok
+    ? `导入完成：新增 ${data.inserted} 例，已存在跳过 ${data.skipped} 例（共 ${data.total} 例）`
+    : `导入失败：${data.detail}`;
+  loadAdmin();
+}
+
+async function adminAssign() {
+  const res = await api("/api/vtt/admin/assign", { method: "POST" });
+  const data = await readJsonSafe(res);
+  document.getElementById("admMsg").textContent = res.ok
+    ? `分配完成：${data.readers} 位医生 × ${data.cases} 例，本次新生成 ${data.created} 条独立随机任务`
+    : `分配失败：${data.detail}`;
+  loadAdmin();
+}
+
+async function adminExport() {
+  const res = await api("/api/vtt/admin/export.csv");
+  if (!res.ok) { alert("导出失败"); return; }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "vtt_reviews_export.csv";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+document.getElementById("createUserForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const res = await api("/api/vtt/admin/users", {
+    method: "POST",
+    body: JSON.stringify({
+      username: document.getElementById("newUser").value.trim(),
+      password: document.getElementById("newPass").value,
+      display_name: document.getElementById("newName").value.trim(),
+      title: document.getElementById("newTitle").value.trim(),
+      role: "reader",
+    }),
+  });
+  const data = await readJsonSafe(res);
+  document.getElementById("admMsg").textContent = res.ok
+    ? `已创建医生账号：${data.username}（请点击“为全部医生生成独立随机分配”）`
+    : `创建失败：${data.detail}`;
+  if (res.ok) e.target.reset();
+  loadAdmin();
+});
+
+bootstrap();
