@@ -36,7 +36,12 @@ PACK_DIR = Path(os.getenv("WEB4SYN_VTT_PACK_DIR", str(DEFAULT_PACK)))
 
 SESSION_SECONDS = 12 * 3600
 ITERATIONS = 260000
+MAX_VTT_READERS = 3
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,40}$")
+
+
+def register_code() -> str:
+    return os.getenv("WEB4SYN_REGISTER_CODE", "").strip()
 
 
 def resolve_vtt_image(filename: str) -> Path:
@@ -105,6 +110,7 @@ def init_vtt_db() -> None:
                 role TEXT NOT NULL CHECK(role IN ('admin','reader')),
                 display_name TEXT NOT NULL,
                 title TEXT NOT NULL DEFAULT '',
+                slot_no INTEGER,
                 active INTEGER NOT NULL DEFAULT 1,
                 created_at INTEGER NOT NULL
             );
@@ -159,6 +165,20 @@ def init_vtt_db() -> None:
             """
         )
         # Non-destructive migration for existing vtt.sqlite files.
+        user_cols = {row["name"] for row in c.execute("PRAGMA table_info(vtt_users)")}
+        if "slot_no" not in user_cols:
+            c.execute("ALTER TABLE vtt_users ADD COLUMN slot_no INTEGER")
+        existing_readers = c.execute(
+            "SELECT id, slot_no FROM vtt_users WHERE role='reader' ORDER BY id ASC"
+        ).fetchall()
+        used_slots = {r["slot_no"] for r in existing_readers if r["slot_no"] is not None}
+        for r in existing_readers:
+            if r["slot_no"] is None:
+                for cand in range(1, MAX_VTT_READERS + 100):
+                    if cand not in used_slots:
+                        c.execute("UPDATE vtt_users SET slot_no=? WHERE id=?", (cand, r["id"]))
+                        used_slots.add(cand)
+                        break
         review_cols = {row["name"] for row in c.execute("PRAGMA table_info(vtt_reviews)")}
         if "submission_key" not in review_cols:
             c.execute("ALTER TABLE vtt_reviews ADD COLUMN submission_key TEXT")
@@ -217,6 +237,14 @@ class LoginPayload(BaseModel):
     password: str
 
 
+class RegisterPayload(BaseModel):
+    username: str
+    password: str = Field(min_length=6, max_length=256)
+    display_name: str = Field(default="", max_length=80)
+    title: str = Field(default="", max_length=80)
+    invite_code: Optional[str] = Field(default=None, max_length=120)
+
+
 class CreateUserPayload(BaseModel):
     username: str
     password: str = Field(min_length=6)
@@ -235,6 +263,89 @@ class SubmitPayload(BaseModel):
     guessed_source: Literal["real", "virtual"]
     quality_score: int = Field(ge=1, le=5)
     confidence: Optional[int] = Field(default=None, ge=1, le=5)
+
+
+def _next_available_slot(c: sqlite3.Connection) -> int:
+    rows = c.execute("SELECT slot_no FROM vtt_users WHERE role='reader'").fetchall()
+    if len(rows) >= MAX_VTT_READERS:
+        raise HTTPException(409, f"名额已满，最多仅支持 {MAX_VTT_READERS} 名医生注册")
+    used = {r["slot_no"] for r in rows if r["slot_no"] is not None}
+    for cand in range(1, MAX_VTT_READERS + 1):
+        if cand not in used:
+            return cand
+    raise HTTPException(409, f"名额已满，最多仅支持 {MAX_VTT_READERS} 名医生注册")
+
+
+def _assign_fixed_slot_cases(c: sqlite3.Connection, user_id: int, slot_no: int) -> int:
+    """Assign all imported VTT cases to a reader in their slot's fixed deterministic order."""
+    cases = [dict(r) for r in c.execute("SELECT id, vtt_id FROM vtt_cases ORDER BY id ASC").fetchall()]
+    if not cases:
+        return 0
+    existing_case_ids = {
+        row["case_id"]
+        for row in c.execute("SELECT case_id FROM vtt_assignments WHERE user_id=?", (user_id,)).fetchall()
+    }
+    missing = [cs for cs in cases if cs["id"] not in existing_case_ids]
+    if not missing:
+        return 0
+    max_order = c.execute(
+        "SELECT COALESCE(MAX(display_order), 0) FROM vtt_assignments WHERE user_id=?",
+        (user_id,),
+    ).fetchone()[0]
+    seed_int = int(hashlib.sha256(f"vtt_order::slot_{slot_no}".encode()).hexdigest()[:12], 16)
+    rng = random.Random(seed_int)
+    rng.shuffle(missing)
+    now = int(time.time())
+    for idx, cs in enumerate(missing, start=max_order + 1):
+        pub_code = f"CASE-{idx:03d}-{secrets.token_hex(2).upper()}"
+        c.execute(
+            """INSERT INTO vtt_assignments(user_id, case_id, display_order, public_code, status, assigned_at)
+               VALUES (?,?,?,?,'pending',?)""",
+            (user_id, cs["id"], idx, pub_code, now),
+        )
+    return len(missing)
+
+
+@router.get("/auth/registration-info")
+def registration_info():
+    with vtt_db() as c:
+        registered = c.execute("SELECT COUNT(*) FROM vtt_users WHERE role='reader'").fetchone()[0]
+    remaining = max(0, MAX_VTT_READERS - registered)
+    return {
+        "limit": MAX_VTT_READERS,
+        "registered": registered,
+        "remaining": remaining,
+        "open": remaining > 0,
+        "invite_code_required": bool(register_code()),
+    }
+
+
+@router.post("/auth/register", status_code=201)
+def register_reader(payload: RegisterPayload):
+    """Self-register a VTT reader (max 3) and immediately assign their fixed slot task pack."""
+    expected_code = register_code()
+    if expected_code and not hmac.compare_digest((payload.invite_code or "").strip(), expected_code):
+        raise HTTPException(403, "注册邀请码错误")
+    uname = payload.username.strip()
+    if not USERNAME_RE.match(uname):
+        raise HTTPException(422, "账号需为 2-40 位字母、数字或 _.-")
+    with vtt_db(immediate=True) as c:
+        slot_no = _next_available_slot(c)
+        if c.execute("SELECT 1 FROM vtt_users WHERE username=?", (uname,)).fetchone():
+            raise HTTPException(409, "账号已存在")
+        cur = c.execute(
+            """INSERT INTO vtt_users(username, password_hash, role, display_name, title, slot_no, active, created_at)
+               VALUES (?,?,'reader',?,?,?,1,?)""",
+            (uname, hash_password(payload.password), payload.display_name.strip(),
+             payload.title.strip(), slot_no, int(time.time())),
+        )
+        new_id = cur.lastrowid
+        assigned = _assign_fixed_slot_cases(c, new_id, slot_no)
+        audit(c, None, "reader_self_registered", {
+            "user_id": new_id, "username": uname, "slot_no": slot_no, "assigned": assigned,
+        })
+    msg = f"注册成功（槽位 #{slot_no}），已自动分配 {assigned} 例固定任务，请直接登录" if assigned else f"注册成功（槽位 #{slot_no}），请直接登录"
+    return {"ok": True, "id": new_id, "username": uname, "slot_no": slot_no, "assigned": assigned, "message": msg}
 
 
 @router.post("/auth/login")
@@ -422,27 +533,31 @@ def admin_overview(admin: dict = Depends(require_admin)):
     with vtt_db() as c:
         total_cases = c.execute("SELECT COUNT(*) FROM vtt_cases").fetchone()[0]
         readers = c.execute(
-            """SELECT u.id, u.username, u.display_name, u.title, u.active,
+            """SELECT u.id, u.username, u.display_name, u.title, u.slot_no, u.active,
                       COUNT(a.id) AS assigned,
+                      SUM(CASE WHEN a.status='opened' THEN 1 ELSE 0 END) AS opened,
                       SUM(CASE WHEN a.status='submitted' THEN 1 ELSE 0 END) AS submitted,
                       MAX(a.submitted_at) AS last_submitted_at
                FROM vtt_users u
                LEFT JOIN vtt_assignments a ON a.user_id = u.id
                WHERE u.role = 'reader'
                GROUP BY u.id
-               ORDER BY u.id ASC"""
+               ORDER BY u.slot_no ASC, u.id ASC"""
         ).fetchall()
     return {
         "pack_dir": str(PACK_DIR),
         "total_cases": total_cases,
+        "reader_limit": MAX_VTT_READERS,
         "readers": [
             {
                 "id": r["id"],
                 "username": r["username"],
                 "display_name": r["display_name"],
                 "title": r["title"],
+                "slot_no": r["slot_no"],
                 "active": bool(r["active"]),
                 "assigned": int(r["assigned"] or 0),
+                "opened": int(r["opened"] or 0),
                 "submitted": int(r["submitted"] or 0),
                 "last_submitted_at": r["last_submitted_at"],
             }
@@ -460,13 +575,42 @@ def admin_create_user(payload: CreateUserPayload, admin: dict = Depends(require_
         exists = c.execute("SELECT 1 FROM vtt_users WHERE username=?", (uname,)).fetchone()
         if exists:
             raise HTTPException(409, "Username already exists")
+        slot_no = _next_available_slot(c) if payload.role == "reader" else None
         cur = c.execute(
-            """INSERT INTO vtt_users(username, password_hash, role, display_name, title, active, created_at)
-               VALUES (?,?,?,?,?,1,?)""",
-            (uname, hash_password(payload.password), payload.role, payload.display_name.strip(), payload.title.strip(), int(time.time())),
+            """INSERT INTO vtt_users(username, password_hash, role, display_name, title, slot_no, active, created_at)
+               VALUES (?,?,?,?,?,?,1,?)""",
+            (uname, hash_password(payload.password), payload.role,
+             payload.display_name.strip(), payload.title.strip(), slot_no, int(time.time())),
         )
-        audit(c, admin["id"], "create_user", {"username": uname, "role": payload.role})
-        return {"ok": True, "id": cur.lastrowid, "username": uname}
+        new_id = cur.lastrowid
+        assigned = _assign_fixed_slot_cases(c, new_id, slot_no) if (payload.role == "reader" and slot_no is not None) else 0
+        audit(c, admin["id"], "create_user", {
+            "username": uname, "role": payload.role, "slot_no": slot_no, "assigned": assigned,
+        })
+        return {"ok": True, "id": new_id, "username": uname, "slot_no": slot_no, "assigned": assigned}
+
+
+@router.delete("/admin/users/{user_id}")
+def admin_delete_user(user_id: int, admin: dict = Depends(require_admin)):
+    """Delete an untouched reader (0 opened/submitted) and free their slot for another registrant."""
+    with vtt_db(immediate=True) as c:
+        row = c.execute(
+            "SELECT id, username, slot_no FROM vtt_users WHERE id=? AND role='reader'",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Reader not found")
+        started = c.execute(
+            "SELECT COUNT(*) FROM vtt_assignments WHERE user_id=? AND status!='pending'",
+            (user_id,),
+        ).fetchone()[0]
+        if started > 0:
+            raise HTTPException(409, "该医生已有已打开或已提交的评阅记录，禁止删除")
+        c.execute("DELETE FROM vtt_assignments WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM vtt_sessions WHERE user_id=?", (user_id,))
+        c.execute("DELETE FROM vtt_users WHERE id=? AND role='reader'", (user_id,))
+        audit(c, admin["id"], "delete_user", {"user_id": user_id, "username": row["username"], "slot_no": row["slot_no"]})
+    return {"ok": True, "username": row["username"], "freed_slot": row["slot_no"]}
 
 
 @router.patch("/admin/users/{user_id}")
@@ -514,49 +658,31 @@ def admin_import_pack(admin: dict = Depends(require_admin)):
                 (vtt_id, filename, str(it.get("phase", "AP+PVP")), str(it.get("window", "WW400_WL40")), now),
             )
             inserted += 1
-        audit(c, admin["id"], "import_pack", {"inserted": inserted, "skipped": skipped})
-    return {"ok": True, "inserted": inserted, "skipped": skipped, "total": inserted + skipped}
+        # Auto-assign imported cases to any already-registered readers.
+        auto_assigned = 0
+        for r in c.execute("SELECT id, slot_no FROM vtt_users WHERE role='reader' AND active=1 ORDER BY id ASC").fetchall():
+            auto_assigned += _assign_fixed_slot_cases(c, r["id"], r["slot_no"] or r["id"])
+        audit(c, admin["id"], "import_pack", {"inserted": inserted, "skipped": skipped, "auto_assigned": auto_assigned})
+    return {"ok": True, "inserted": inserted, "skipped": skipped, "total": inserted + skipped, "auto_assigned": auto_assigned}
 
 
 @router.post("/admin/assign")
 def admin_assign_all(admin: dict = Depends(require_admin)):
-    """Fully-crossed MRMC assignment: every active reader gets all cases in a unique random order."""
-    now = int(time.time())
+    """Ensure all active readers (up to 3) have their fixed slot task pack assigned."""
     created_total = 0
     with vtt_db(immediate=True) as c:
-        cases = [dict(r) for r in c.execute("SELECT id, vtt_id FROM vtt_cases ORDER BY id ASC").fetchall()]
-        if not cases:
+        n_cases = c.execute("SELECT COUNT(*) FROM vtt_cases").fetchone()[0]
+        if not n_cases:
             raise HTTPException(400, "No cases imported yet")
-        readers = [dict(r) for r in c.execute("SELECT id, username FROM vtt_users WHERE role='reader' AND active=1 ORDER BY id ASC").fetchall()]
+        readers = [dict(r) for r in c.execute(
+            "SELECT id, username, slot_no FROM vtt_users WHERE role='reader' AND active=1 ORDER BY slot_no ASC, id ASC"
+        ).fetchall()]
         if not readers:
             raise HTTPException(400, "No active readers found")
-
         for r in readers:
-            existing_case_ids = {
-                row["case_id"]
-                for row in c.execute("SELECT case_id FROM vtt_assignments WHERE user_id=?", (r["id"],)).fetchall()
-            }
-            missing = [cs for cs in cases if cs["id"] not in existing_case_ids]
-            if not missing:
-                continue
-            max_order = c.execute(
-                "SELECT COALESCE(MAX(display_order), 0) FROM vtt_assignments WHERE user_id=?",
-                (r["id"],),
-            ).fetchone()[0]
-            # Independent deterministic random order per reader
-            seed_int = int(hashlib.sha256(f"vtt_order::{r['username']}".encode()).hexdigest()[:12], 16)
-            rng = random.Random(seed_int)
-            rng.shuffle(missing)
-            for idx, cs in enumerate(missing, start=max_order + 1):
-                pub_code = f"CASE-{idx:03d}-{secrets.token_hex(2).upper()}"
-                c.execute(
-                    """INSERT INTO vtt_assignments(user_id, case_id, display_order, public_code, status, assigned_at)
-                       VALUES (?,?,?,?,'pending',?)""",
-                    (r["id"], cs["id"], idx, pub_code, now),
-                )
-                created_total += 1
-        audit(c, admin["id"], "assign_all", {"readers": len(readers), "cases": len(cases), "created": created_total})
-    return {"ok": True, "readers": len(readers), "cases": len(cases), "created": created_total}
+            created_total += _assign_fixed_slot_cases(c, r["id"], r["slot_no"] or r["id"])
+        audit(c, admin["id"], "assign_all", {"readers": len(readers), "cases": n_cases, "created": created_total})
+    return {"ok": True, "readers": len(readers), "cases": n_cases, "created": created_total}
 
 
 @router.get("/admin/export.csv")

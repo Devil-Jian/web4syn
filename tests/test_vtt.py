@@ -49,16 +49,17 @@ def test_vtt_full_workflow_security_idempotency_and_csv_escaping(vtt_client):
     imp2 = client.post("/api/vtt/admin/import", headers=admin_h)
     assert imp2.status_code == 200 and imp2.json()["inserted"] == 0 and imp2.json()["skipped"] == 4
 
-    # Create 2 readers (including formula-like title to test CSV escaping)
+    # Create 2 readers (auto-assigned 4 fixed tasks each immediately on creation)
     for uname, title in [("r1", "=HYPERLINK(\"http://evil\")"), ("r2", "Senior")]:
         res = client.post("/api/vtt/admin/users", headers=admin_h, json={
             "username": uname, "password": "reader-password-123",
             "display_name": f"Dr {uname}", "title": title, "role": "reader",
         })
-        assert res.status_code == 200, res.text
+        assert res.status_code == 200 and res.json()["assigned"] == 4, res.text
 
+    # Re-running /admin/assign is idempotent (0 new duplicates created)
     asg = client.post("/api/vtt/admin/assign", headers=admin_h)
-    assert asg.status_code == 200 and asg.json()["created"] == 8
+    assert asg.status_code == 200 and asg.json()["created"] == 0
 
     r1_h = _login(client, "r1", "reader-password-123")
     r2_h = _login(client, "r2", "reader-password-123")
@@ -144,3 +145,59 @@ def test_vtt_create_reader_without_name_and_edit_later(vtt_client):
     assert row["display_name"] == "王主任" and row["title"] == "主任医师" and row["submitted"] == 1
     csv_text = client.get("/api/vtt/admin/export.csv", headers=admin_h).text
     assert "王主任,主任医师" in csv_text
+
+
+def test_vtt_self_register_max_three_fixed_slots_invite_code_and_release(vtt_client, monkeypatch):
+    client, _ = vtt_client
+    admin_h = _login(client, "admin", "vtt-admin-secret-12345")
+    assert client.post("/api/vtt/admin/import", headers=admin_h).status_code == 200
+
+    monkeypatch.setenv("WEB4SYN_REGISTER_CODE", "VTT2026")
+    info = client.get("/api/vtt/auth/registration-info").json()
+    assert info == {"limit": 3, "registered": 0, "remaining": 3, "open": True, "invite_code_required": True}
+
+    # Missing/wrong invite code rejected
+    assert client.post("/api/vtt/auth/register", json={
+        "username": "bad_doc", "password": "password123", "invite_code": "NOPE"
+    }).status_code == 403
+
+    # Register 3 doctors -> auto-assigned fixed slots 1, 2, 3 with all 4 cases each
+    for expected_slot in (1, 2, 3):
+        res = client.post("/api/vtt/auth/register", json={
+            "username": f"vdoc{expected_slot}", "password": "password123", "invite_code": "VTT2026"
+        })
+        assert res.status_code == 201, res.text
+        assert res.json()["slot_no"] == expected_slot and res.json()["assigned"] == 4
+
+    # 4th self-registration and admin create are both blocked
+    assert client.post("/api/vtt/auth/register", json={
+        "username": "vdoc4", "password": "password123", "invite_code": "VTT2026"
+    }).status_code == 409
+    assert client.post("/api/vtt/admin/users", headers=admin_h, json={
+        "username": "vdoc4", "password": "password123", "role": "reader"
+    }).status_code == 409
+
+    # Record slot #3's fixed order before releasing vdoc3
+    with vtt.vtt_db() as c:
+        v1_id = c.execute("SELECT id FROM vtt_users WHERE username='vdoc1'").fetchone()["id"]
+        v3_id = c.execute("SELECT id FROM vtt_users WHERE username='vdoc3'").fetchone()["id"]
+        slot3_order = [r["case_id"] for r in c.execute(
+            "SELECT case_id FROM vtt_assignments WHERE user_id=? ORDER BY display_order", (v3_id,)).fetchall()]
+
+    # vdoc1 opens a task -> cannot be deleted
+    v1_h = _login(client, "vdoc1", "password123")
+    assert client.get("/api/vtt/tasks/next", headers=v1_h).status_code == 200
+    assert client.delete(f"/api/vtt/admin/users/{v1_id}", headers=admin_h).status_code == 409
+
+    # vdoc3 has 0 opened/submitted -> deleting frees slot #3 for vdoc4 with exact same fixed order
+    deleted = client.delete(f"/api/vtt/admin/users/{v3_id}", headers=admin_h)
+    assert deleted.status_code == 200 and deleted.json()["freed_slot"] == 3
+    r4 = client.post("/api/vtt/auth/register", json={
+        "username": "vdoc4", "password": "password123", "invite_code": "VTT2026"
+    })
+    assert r4.status_code == 201 and r4.json()["slot_no"] == 3 and r4.json()["assigned"] == 4
+    with vtt.vtt_db() as c:
+        v4_id = c.execute("SELECT id FROM vtt_users WHERE username='vdoc4'").fetchone()["id"]
+        v4_order = [r["case_id"] for r in c.execute(
+            "SELECT case_id FROM vtt_assignments WHERE user_id=? ORDER BY display_order", (v4_id,)).fetchall()]
+    assert v4_order == slot3_order

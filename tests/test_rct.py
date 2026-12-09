@@ -527,34 +527,105 @@ def test_prepublish_nine_slots_preserve_early_reader_and_transfer_untouched_slot
         "submission_key":secrets.token_hex(20),"lesion_visible":"no","diagnostic_confidence":5
     }).status_code==200
 
-    # Doctor 2 self-registers later during the published round, gets grade set, receives an untouched slot.
-    assert client.post("/api/rct/auth/register",json={
+    # Doctor 2 self-registers later during the published round -> auto-claims an untouched slot immediately.
+    reg2=client.post("/api/rct/auth/register",json={
         "username":"dr_two","display_name":"Doctor Two","password":"doctor2-password"
-    }).status_code==201
+    })
+    assert reg2.status_code==201 and reg2.json()["assigned_tasks"]==2
     readers=client.get("/api/rct/admin/readers",headers=administrator).json()
     dr1_row=next(r for r in readers if r["username"]=="dr_one")
     dr2_row=next(r for r in readers if r["username"]=="dr_two")
     slot_row=next(r for r in readers if r["username"].startswith("slot"))
-    assert dr1_row["completed"]==1 and slot_row["assigned"]==2 and slot_row["opened"]==0
+    assert dr1_row["completed"]==1 and dr2_row["assigned"]==2 and slot_row["assigned"]==2 and slot_row["opened"]==0
 
+    # Admin can fill in Doctor 2's unset grade even after auto-claim.
     assert client.patch(f"/api/rct/admin/readers/{dr2_row['id']}",headers=administrator,json={
         "display_name":"Doctor Two","level":"intermediate"
     }).status_code==200
-    # Cannot transfer a slot that already has opened/submitted readings.
+    # Cannot transfer a slot that already has opened/submitted readings, or to a doctor already assigned.
     assert client.post(f"/api/rct/admin/readers/{dr1_row['id']}/transfer",headers=administrator,json={
         "target_reader_id":dr2_row["id"],"remove_source":True
     }).status_code==409
-
-    # Transfer untouched placeholder slot cleanly to Doctor 2.
-    moved=client.post(f"/api/rct/admin/readers/{slot_row['id']}/transfer",headers=administrator,json={
+    assert client.post(f"/api/rct/admin/readers/{slot_row['id']}/transfer",headers=administrator,json={
         "target_reader_id":dr2_row["id"],"remove_source":True
-    })
-    assert moved.status_code==200,moved.text
-    assert moved.json()["moved"]==2 and moved.json()["to"]=="dr_two"
+    }).status_code==409
 
     # Doctor 2 immediately sees their 2 tasks; Doctor 1's completed result is untouched.
     dr2=auth(client,"dr_two","doctor2-password")
     assert client.get("/api/rct/tasks/summary",headers=dr2).json()=={"total":2,"completed":0,"remaining":2}
     assert client.get("/api/rct/tasks/summary",headers=dr1).json()=={"total":2,"completed":1,"remaining":1}
-    remaining_usernames={r["username"] for r in client.get("/api/rct/admin/readers",headers=administrator).json()}
-    assert slot_row["username"] not in remaining_usernames and "dr_two" in remaining_usernames
+    remaining_placeholders=[r for r in client.get("/api/rct/admin/readers",headers=administrator).json()
+                            if r["registration_status"]=="placeholder"]
+    assert len(remaining_placeholders)==7
+
+
+def test_rct_fixed_nine_slot_auto_claim_cap_invite_code_and_release(client, monkeypatch):
+    administrator=auth(client,"admin","change-this-in-production-12345")
+    assert client.put("/api/rct/admin/study",headers=administrator,json={"target":18}).status_code==200
+    # Pre-publish all 9 fixed slots even with 0 real doctors registered yet.
+    filled=client.post("/api/rct/admin/readers/placeholders",headers=administrator,json={"target_total":9})
+    assert filled.status_code==200 and len(filled.json()["created"])==9
+    cases=[{"patient_code":f"FX{i:03d}","pack_filename":f"FX{i:03d}.h5","center":"GX"} for i in range(18)]
+    assert client.post("/api/rct/admin/patients/import",headers=administrator,json={"patients":cases}).status_code==200
+    assert client.post("/api/rct/admin/randomize",headers=administrator,json={"seed":"fixed-9"}).status_code==200
+    assert client.post("/api/rct/admin/publish",headers=administrator).status_code==200
+
+    monkeypatch.setenv("WEB4SYN_REGISTER_CODE","TRIAL2026")
+    info=client.get("/api/rct/auth/registration-info").json()
+    assert info=={"limit":9,"registered":0,"remaining":9,"open":True,"invite_code_required":True}
+
+    # Wrong/missing invite code rejected
+    assert client.post("/api/rct/auth/register",json={
+        "username":"doc_bad","display_name":"Bad","password":"password123","invite_code":"WRONG"
+    }).status_code==403
+
+    # Register 9 real doctors; each immediately auto-claims 2 fixed tasks
+    for i in range(1,10):
+        res=client.post("/api/rct/auth/register",json={
+            "username":f"auto_doc_{i}","display_name":f"Doctor {i}",
+            "password":"password123","invite_code":"TRIAL2026"
+        })
+        assert res.status_code==201,res.text
+        assert res.json()["assigned_tasks"]==2
+
+    full=client.get("/api/rct/auth/registration-info").json()
+    assert full["registered"]==9 and full["remaining"]==0 and not full["open"]
+
+    # 10th self-registration and admin create are both blocked
+    assert client.post("/api/rct/auth/register",json={
+        "username":"auto_doc_10","display_name":"Doctor 10",
+        "password":"password123","invite_code":"TRIAL2026"
+    }).status_code==409
+    assert client.post("/api/rct/admin/readers",headers=administrator,json={
+        "username":"admin_doc_10","display_name":"Admin 10","level":"senior","password":"password123"
+    }).status_code==409
+
+    # Doctor 1 completes a case -> cannot be released
+    d1=auth(client,"auto_doc_1","password123")
+    t1=client.get("/api/rct/tasks/next",headers=d1).json()["task"]
+    assert client.get(f"/api/rct/tasks/{t1['id']}",headers=d1).status_code==200
+    assert client.post(f"/api/rct/tasks/{t1['id']}/submit",headers=d1,json={
+        "submission_key":secrets.token_hex(20),"lesion_visible":"no","diagnostic_confidence":5
+    }).status_code==200
+
+    readers=client.get("/api/rct/admin/readers",headers=administrator).json()
+    d1_row=next(r for r in readers if r["username"]=="auto_doc_1")
+    d9_row=next(r for r in readers if r["username"]=="auto_doc_9")
+    assert client.post(f"/api/rct/admin/readers/{d1_row['id']}/release",headers=administrator).status_code==409
+
+    # Release untouched Doctor 9 -> recycles 2 fixed tasks to placeholder, Doctor 10 auto-claims them
+    with rct.database() as db:
+        d9_tasks={r["id"] for r in db.execute("SELECT id FROM rct_tasks WHERE reader_id=?",(d9_row["id"],))}
+    rel=client.post(f"/api/rct/admin/readers/{d9_row['id']}/release",headers=administrator)
+    assert rel.status_code==200 and rel.json()["tasks"]==2
+    assert client.get("/api/rct/auth/registration-info").json()["remaining"]==1
+
+    r10=client.post("/api/rct/auth/register",json={
+        "username":"auto_doc_10","display_name":"Doctor 10",
+        "password":"password123","invite_code":"TRIAL2026"
+    })
+    assert r10.status_code==201 and r10.json()["assigned_tasks"]==2
+    with rct.database() as db:
+        d10_id=db.execute("SELECT id FROM rct_users WHERE username='auto_doc_10'").fetchone()["id"]
+        d10_tasks={r["id"] for r in db.execute("SELECT id FROM rct_tasks WHERE reader_id=?",(d10_id,))}
+    assert d10_tasks==d9_tasks

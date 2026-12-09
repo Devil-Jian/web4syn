@@ -19,13 +19,16 @@
       <button type="submit">登录平台</button>
     </form>
     <button type="button" class="quiet auth-link" id="show-register">医生注册账号</button>
+    <p id="register-quota" class="hint" style="text-align:center;margin-top:8px"></p>
     <div id="registration-panel" hidden>
       <h2>医生注册</h2>
+      <p id="registration-quota-hint" class="hint"></p>
       <form id="registration-form" class="stack" autocomplete="off">
         <label>登录账号（至少3位字母、数字或下划线）<input name="username" required minlength="3" maxlength="80" pattern="[A-Za-z0-9_-]+" autocomplete="username"></label>
         <label>姓名或阅片代号 <input name="display_name" maxlength="80" required></label>
         <label>设置密码（至少6位）<input name="password" type="password" minlength="6" maxlength="256" autocomplete="new-password" required></label>
         <label>确认密码 <input name="confirm_password" type="password" minlength="6" maxlength="256" autocomplete="new-password" required></label>
+        <label id="register-invite-wrap" hidden>注册邀请码 <input name="invite_code" maxlength="120" autocomplete="off"></label>
         <button type="submit">注册</button>
         <button type="button" id="cancel-register" class="quiet">返回登录</button>
       </form>
@@ -47,8 +50,8 @@
         <p id="launch-result" class="hint"></p>
       </article>
       <article class="card">
-        <h2>① 用户账号管理</h2>
-        <p class="hint">可直接添加医生账号、补齐 9 人预留槽位后提前发布；后续医生注册或新建账号后，将未开始的预留槽位一键移交即可，已阅片医生的结果永久保留。</p>
+        <h2>① 用户账号管理（最多 9 名医生）</h2>
+        <p class="hint">先点击「补齐至 9 人预留槽位」并发布 9 份固定任务；后续医生自助注册或管理员建号时自动领取 1 份固定任务（不动态均分），满 9 人自动停止注册。误注册且 0 进度的账号可点「释放槽位」回收。</p>
         <form id="reader-form" class="stack compact">
           <label>登录账号 <input name="username" autocomplete="off" pattern="[A-Za-z0-9_-]+" required></label>
           <label>姓名/代号 <input name="display_name" required></label>
@@ -232,5 +235,5 @@
   </section>
   <div id="notification" role="status" aria-live="polite"></div>
 </main>
-<script src="/static/rct.js?v=27" defer></script>
+<script src="/static/rct.js?v=28" defer></script>
 </body></html>

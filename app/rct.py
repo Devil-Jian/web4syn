@@ -37,8 +37,18 @@ LABELS = {"HCC", "ICC", "MET", "FNH", "HEM", "CYST", "OTHER", "UNSURE"}
 PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 SESSION_SECONDS = 12 * 3600
 ITERATIONS = 260000
+MAX_RCT_READERS = 9
 RESET_LOCK = threading.Lock()
 RESET_CONFIRM = "RESET TEST STUDY"
+
+
+def register_code() -> str:
+    return os.getenv("WEB4SYN_REGISTER_CODE", "").strip()
+
+
+def _is_placeholder_sql(alias: str = "") -> str:
+    p = f"{alias}." if alias else ""
+    return f"({p}registration_status='placeholder' OR ({p}username GLOB 'slot[0-9][0-9]' AND {p}display_name LIKE '预留槽位%'))"
 
 
 @contextmanager
@@ -207,6 +217,7 @@ class ReaderRegistration(BaseModel):
     username: str = Field(min_length=3, max_length=80)
     display_name: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=6, max_length=256)
+    invite_code: str | None = Field(default=None, max_length=120)
 
 
 class ReaderCreate(BaseModel):
@@ -322,23 +333,84 @@ def require_draft(c):
         raise HTTPException(409, "Study is already published")
 
 
+def _claim_fixed_slot_for_reader(c, new_reader_id: int, new_username: str, actor_id):
+    """Atomically bind the next untouched placeholder slot (if any) to a newly added reader."""
+    placeholder = c.execute(f"""
+        SELECT u.id, u.username, COUNT(t.id) AS total,
+               SUM(CASE WHEN t.status!='assigned' THEN 1 ELSE 0 END) AS started
+        FROM rct_users u
+        LEFT JOIN rct_tasks t ON t.reader_id = u.id
+        WHERE u.role='reader' AND {_is_placeholder_sql('u')}
+        GROUP BY u.id
+        HAVING started = 0 OR started IS NULL
+        ORDER BY CASE WHEN total > 0 THEN 0 ELSE 1 END, u.id ASC
+        LIMIT 1
+    """).fetchone()
+    if not placeholder:
+        return 0, None
+    moved = int(placeholder["total"] or 0)
+    if moved > 0:
+        c.execute("UPDATE rct_tasks SET reader_id=? WHERE reader_id=?",
+                  (new_reader_id, placeholder["id"]))
+    c.execute("DELETE FROM rct_sessions WHERE user_id=?", (placeholder["id"],))
+    c.execute("DELETE FROM rct_users WHERE id=? AND role='reader'", (placeholder["id"],))
+    if moved > 0:
+        audit(c, actor_id, "slot_auto_assigned", {
+            "from_slot": placeholder["username"],
+            "to_reader_id": new_reader_id,
+            "to_username": new_username,
+            "tasks": moved,
+        })
+    return moved, placeholder["username"]
+
+
+def _count_real_readers(c) -> int:
+    return c.execute(
+        f"SELECT COUNT(*) FROM rct_users WHERE role='reader' AND NOT {_is_placeholder_sql()}"
+    ).fetchone()[0]
+
+
+@router.get("/auth/registration-info")
+def registration_info():
+    with database() as c:
+        real_count = _count_real_readers(c)
+        remaining = max(0, MAX_RCT_READERS - real_count)
+    return {
+        "limit": MAX_RCT_READERS,
+        "registered": real_count,
+        "remaining": remaining,
+        "open": remaining > 0,
+        "invite_code_required": bool(register_code()),
+    }
+
+
 @router.post("/auth/register", status_code=201)
 def register_reader(payload: ReaderRegistration):
-    """Self-registration creates an active reader account; task authorization remains separate."""
-    username=payload.username.strip()
-    display_name=payload.display_name.strip()
-    if not PATTERN.fullmatch(username) or len(username)<3 or not display_name:
+    """Self-registration creates an active reader (max 9) and auto-claims the next fixed slot."""
+    expected_code = register_code()
+    if expected_code and not hmac.compare_digest((payload.invite_code or "").strip(), expected_code):
+        raise HTTPException(403, "注册邀请码错误")
+    username = payload.username.strip()
+    display_name = payload.display_name.strip()
+    if not PATTERN.fullmatch(username) or len(username) < 3 or not display_name:
         raise HTTPException(422, "Invalid username or display name")
     with database(immediate=True) as c:
+        if _count_real_readers(c) >= MAX_RCT_READERS:
+            raise HTTPException(409, f"名额已满，最多仅支持 {MAX_RCT_READERS} 名医生注册")
         try:
-            cursor=c.execute("""INSERT INTO rct_users
+            cursor = c.execute("""INSERT INTO rct_users
               (username,password_hash,role,display_name,level,enabled,registration_status)
               VALUES(?,?,'reader',?,?,1,'approved')""",
-              (username,password_hash(payload.password),display_name,None))
+              (username, password_hash(payload.password), display_name, None))
         except sqlite3.IntegrityError:
-            raise HTTPException(409,"Username already exists")
-        audit(c,None,"reader_self_registered",{"reader_id":cursor.lastrowid})
-    return {"ok":True,"status":"approved","message":"注册成功，请直接登录"}
+            raise HTTPException(409, "Username already exists")
+        new_id = cursor.lastrowid
+        moved, slot_name = _claim_fixed_slot_for_reader(c, new_id, username, None)
+        audit(c, None, "reader_self_registered", {
+            "reader_id": new_id, "assigned_tasks": moved, "claimed_slot": slot_name,
+        })
+    msg = f"注册成功，已自动分配 {moved} 例固定任务，请直接登录" if moved else "注册成功，请直接登录"
+    return {"ok": True, "status": "approved", "assigned_tasks": moved, "message": msg}
 
 
 @router.post("/auth/login")
@@ -575,16 +647,22 @@ def create_reader(payload: ReaderCreate, user=Depends(admin)):
     if not PATTERN.fullmatch(payload.username):
         raise HTTPException(422, "Invalid reader username")
     with database(immediate=True) as c:
-        # New readers added during an active round have no assigned tasks.
+        if _count_real_readers(c) >= MAX_RCT_READERS:
+            raise HTTPException(409, f"名额已满，最多仅支持 {MAX_RCT_READERS} 名医生")
         try:
-            c.execute("""INSERT INTO rct_users(username,password_hash,role,display_name,level)
-                         VALUES(?,?,'reader',?,?)""",
+            cursor = c.execute("""INSERT INTO rct_users(username,password_hash,role,display_name,level,registration_status)
+                         VALUES(?,?,'reader',?,?,'approved')""",
                       (payload.username, password_hash(payload.password),
                        payload.display_name, payload.level))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "Username already exists")
-        audit(c, user["id"], "reader_created", {"username": payload.username, "level": payload.level})
-    return {"ok": True}
+        new_id = cursor.lastrowid
+        moved, slot_name = _claim_fixed_slot_for_reader(c, new_id, payload.username, user["id"])
+        audit(c, user["id"], "reader_created", {
+            "username": payload.username, "level": payload.level,
+            "assigned_tasks": moved, "claimed_slot": slot_name,
+        })
+    return {"ok": True, "assigned_tasks": moved}
 
 
 @router.get("/admin/readers")
@@ -624,11 +702,47 @@ def create_placeholder_slots(payload: PlaceholderSlotsRequest, user=Depends(admi
             pw = secrets.token_urlsafe(18)
             c.execute("""INSERT INTO rct_users
                          (username,password_hash,role,display_name,level,enabled,registration_status)
-                         VALUES(?,?,'reader',?,NULL,1,'approved')""",
+                         VALUES(?,?,'reader',?,NULL,1,'placeholder')""",
                       (uname, password_hash(pw), f"预留槽位 {idx - 1:02d}"))
             created.append(uname)
         audit(c, user["id"], "placeholder_slots_created", {"created": created})
     return {"ok": True, "created": created, "active": active + len(created)}
+
+
+@router.post("/admin/readers/{reader_id}/release")
+def release_untouched_reader_slot(reader_id: int, user=Depends(admin)):
+    """Recycle an untouched doctor's fixed tasks (0 opened/submitted) back into a placeholder slot and delete the doctor."""
+    with database(immediate=True) as c:
+        if study(c)["status"] == "locked":
+            raise HTTPException(409, "Study is locked")
+        record = require_managed_reader(c, reader_id)
+        if record["registration_status"] == "placeholder":
+            raise HTTPException(409, "该账号本身已是空闲预留槽位")
+        total = c.execute("SELECT COUNT(*) FROM rct_tasks WHERE reader_id=?", (reader_id,)).fetchone()[0]
+        if total == 0:
+            raise HTTPException(409, "该账号没有分配任务，请直接删除")
+        started = c.execute(
+            "SELECT COUNT(*) FROM rct_tasks WHERE reader_id=? AND status!='assigned'", (reader_id,)
+        ).fetchone()[0]
+        if started > 0:
+            raise HTTPException(409, "该医生已有已打开或已完成的阅片任务，禁止释放回收")
+        existing = {r["username"] for r in c.execute("SELECT username FROM rct_users")}
+        idx = 1
+        while f"slot{idx:02d}" in existing:
+            idx += 1
+        slot_name = f"slot{idx:02d}"
+        cur = c.execute("""INSERT INTO rct_users
+            (username,password_hash,role,display_name,level,enabled,registration_status)
+            VALUES(?,?,'reader',?,NULL,1,'placeholder')""",
+            (slot_name, password_hash(secrets.token_urlsafe(18)), f"预留槽位 {idx:02d}"))
+        slot_id = cur.lastrowid
+        c.execute("UPDATE rct_tasks SET reader_id=? WHERE reader_id=?", (slot_id, reader_id))
+        c.execute("DELETE FROM rct_sessions WHERE user_id=?", (reader_id,))
+        c.execute("DELETE FROM rct_users WHERE id=? AND role='reader'", (reader_id,))
+        audit(c, user["id"], "slot_recycled", {
+            "removed_username": record["username"], "slot": slot_name, "tasks": total,
+        })
+    return {"ok": True, "slot": slot_name, "tasks": total}
 
 
 @router.post("/admin/readers/{source_id}/transfer")
@@ -701,10 +815,12 @@ def update_reader(reader_id: int, payload: ReaderUpdate, user=Depends(admin)):
         raise HTTPException(422, "Display name required")
     with database(immediate=True) as c:
         old = require_managed_reader(c, reader_id)
-        # Once a reader has assigned tasks or study is locked, their grade is fixed.
-        # Unassigned newly registered doctors may have their grade filled in before receiving a slot.
-        if payload.level != old["level"] and (reader_has_assignments(c, reader_id)
-                                             or study(c)["status"] == "locked"):
+        # Once a reader has assigned tasks with an established grade (or study is locked), grade is fixed.
+        # Filling in an unset grade (None) for a newly self-registered doctor remains allowed before lock.
+        if payload.level != old["level"] and (
+            study(c)["status"] == "locked"
+            or (old["level"] is not None and reader_has_assignments(c, reader_id))
+        ):
             raise HTTPException(409, "Reader grade cannot change after randomization")
         c.execute("UPDATE rct_users SET display_name=?,level=? WHERE id=?",
                   (name, payload.level, reader_id))

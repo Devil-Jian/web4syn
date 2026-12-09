@@ -25,6 +25,77 @@ async function api(path, opts = {}) {
   return res;
 }
 
+async function refreshVttQuota() {
+  try {
+    const res = await fetch("/api/vtt/auth/registration-info", { cache: "no-store" });
+    if (!res.ok) return;
+    const info = await res.json();
+    const hint = info.open
+      ? `医生名额：已注册 ${info.registered} / ${info.limit}，剩余 ${info.remaining} 个（注册即分固定任务）`
+      : `医生名额已满（${info.registered} / ${info.limit}），停止注册`;
+    document.getElementById("vttQuotaHint").textContent = hint;
+    document.getElementById("showRegisterBtn").disabled = !info.open;
+    const invWrap = document.getElementById("regInviteWrap");
+    const invInput = document.getElementById("regInvite");
+    invWrap.classList.toggle("hidden", !info.invite_code_required);
+    invInput.required = !!info.invite_code_required;
+  } catch (_) {}
+}
+
+function toggleRegister(open) {
+  document.getElementById("authCardTitle").textContent = open ? "医生注册" : "账号登录";
+  document.getElementById("loginForm").classList.toggle("hidden", open);
+  document.getElementById("showRegisterBtn").classList.toggle("hidden", open);
+  document.getElementById("registerForm").classList.toggle("hidden", !open);
+  if (open) {
+    document.getElementById("regMsg").textContent = "";
+    refreshVttQuota();
+  }
+}
+
+document.getElementById("registerForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const msgEl = document.getElementById("regMsg");
+  msgEl.style.color = "var(--danger)";
+  msgEl.textContent = "";
+  const pw = document.getElementById("regPass").value;
+  if (pw !== document.getElementById("regPass2").value) {
+    msgEl.textContent = "两次输入的密码不一致";
+    return;
+  }
+  const btn = document.getElementById("regSubmitBtn");
+  btn.disabled = true;
+  try {
+    const payload = {
+      username: document.getElementById("regUser").value.trim(),
+      display_name: document.getElementById("regName").value.trim(),
+      title: document.getElementById("regTitle").value.trim(),
+      password: pw,
+    };
+    const inv = document.getElementById("regInvite").value.trim();
+    if (inv) payload.invite_code = inv;
+    const res = await fetch("/api/vtt/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify(payload),
+    });
+    const data = await readJsonSafe(res);
+    if (!res.ok) {
+      msgEl.textContent = data.detail || "注册失败";
+      return;
+    }
+    e.target.reset();
+    msgEl.style.color = "var(--green)";
+    msgEl.textContent = data.message || "注册成功，请返回登录";
+    await refreshVttQuota();
+  } catch (err) {
+    msgEl.textContent = err.message || "网络错误";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 function clearSession() {
   authToken = "";
   currentUser = null;
@@ -36,9 +107,11 @@ function clearSession() {
   const img = document.getElementById("vttImage");
   if (img) img.removeAttribute("src");
   sessionStorage.removeItem(TOKEN_KEY);
+  toggleRegister(false);
   document.getElementById("loginView").classList.remove("hidden");
   document.getElementById("readerView").classList.add("hidden");
   document.getElementById("adminView").classList.add("hidden");
+  refreshVttQuota();
 }
 
 async function logout() {
@@ -259,6 +332,7 @@ async function loadAdmin() {
     const pct = r.assigned ? ((r.submitted / r.assigned) * 100).toFixed(1) + "%" : "0%";
     const ts = r.last_submitted_at ? new Date(r.last_submitted_at * 1000).toLocaleString() : "—";
     const tr = document.createElement("tr");
+    appendTextCell(tr, r.slot_no ? `#${r.slot_no}` : "—");
     appendTextCell(tr, r.username, true);
     appendTextCell(tr, r.display_name || "—");
     appendTextCell(tr, r.title || "—");
@@ -266,6 +340,8 @@ async function loadAdmin() {
     appendTextCell(tr, pct);
     appendTextCell(tr, ts);
     const actTd = document.createElement("td");
+    actTd.style.display = "flex";
+    actTd.style.gap = "6px";
     const editBtn = document.createElement("button");
     editBtn.type = "button";
     editBtn.className = "btn btn-ghost";
@@ -274,10 +350,31 @@ async function loadAdmin() {
     editBtn.textContent = "编辑";
     editBtn.onclick = () => openEditUser(r);
     actTd.appendChild(editBtn);
+    if (!r.opened && !r.submitted) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-ghost";
+      delBtn.style.padding = "4px 10px";
+      delBtn.style.fontSize = "12px";
+      delBtn.style.color = "var(--danger)";
+      delBtn.textContent = "删除释放";
+      delBtn.onclick = () => deleteUntouchedReader(r);
+      actTd.appendChild(delBtn);
+    }
     tr.appendChild(actTd);
     tbody.appendChild(tr);
   });
   document.getElementById("admSubmitted").textContent = `${totSub} / ${totAsg}`;
+}
+
+async function deleteUntouchedReader(r) {
+  if (!confirm(`确认删除 0 进度账号 ${r.username} 并释放槽位 #${r.slot_no || ""}？`)) return;
+  const res = await api(`/api/vtt/admin/users/${r.id}`, { method: "DELETE" });
+  const data = await readJsonSafe(res);
+  document.getElementById("admMsg").textContent = res.ok
+    ? `已删除账号 ${data.username}，槽位 #${data.freed_slot} 已释放`
+    : `删除失败：${data.detail}`;
+  loadAdmin();
 }
 
 document.getElementById("editUserForm").addEventListener("submit", async (e) => {
@@ -342,10 +439,11 @@ document.getElementById("createUserForm").addEventListener("submit", async (e) =
   });
   const data = await readJsonSafe(res);
   document.getElementById("admMsg").textContent = res.ok
-    ? `已创建医生账号：${data.username}（请点击“为全部医生生成独立随机分配”）`
+    ? `已创建医生账号：${data.username}（槽位 #${data.slot_no}，已自动分配 ${data.assigned} 例固定任务）`
     : `创建失败：${data.detail}`;
   if (res.ok) e.target.reset();
   loadAdmin();
 });
 
+refreshVttQuota();
 bootstrap();

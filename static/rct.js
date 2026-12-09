@@ -24,11 +24,27 @@ async function api(path, {method="GET", body=null, binary=false, signal=null}={}
   return binary?response.blob():response.json();
 }
 function formData(form) { return Object.fromEntries(new FormData(form)); }
+async function refreshRegistrationQuota(){
+  try{
+    const info=await api("/auth/registration-info");
+    const quotaText=info.open
+      ?("医生名额：已注册 "+info.registered+" / "+info.limit+"，剩余 "+info.remaining+" 个（注册即领固定任务）")
+      :("医生名额已满（"+info.registered+" / "+info.limit+"），停止注册");
+    el("register-quota").textContent=quotaText;
+    el("registration-quota-hint").textContent=quotaText;
+    el("show-register").disabled=!info.open;
+    const inviteWrap=el("register-invite-wrap");
+    const inviteInput=el("registration-form").elements.invite_code;
+    inviteWrap.hidden=!info.invite_code_required;
+    inviteInput.required=!!info.invite_code_required;
+  }catch{}
+}
 function toggleRegistration(open){
   visible("registration-panel",open);
   visible("login-form",!open);
   visible("show-register",!open);
-  if(open)el("registration-result").textContent="";
+  visible("register-quota",!open);
+  if(open){el("registration-result").textContent="";refreshRegistrationQuota();}
 }
 el("show-register").onclick=()=>toggleRegistration(true);
 el("cancel-register").onclick=()=>toggleRegistration(false);
@@ -40,12 +56,14 @@ el("registration-form").onsubmit=async event=>{
   }
   const data=formData(form);
   delete data.confirm_password;
+  if(!data.invite_code)delete data.invite_code;
   const submit=form.querySelector('button[type="submit"]');
   submit.disabled=true;
   try{
-    await api("/auth/register",{method:"POST",body:data});
+    const res=await api("/auth/register",{method:"POST",body:data});
     form.reset();
-    el("registration-result").textContent="注册成功，可以直接登录。";
+    el("registration-result").textContent=res.message||"注册成功，可以直接登录。";
+    await refreshRegistrationQuota();
   }catch(err){el("registration-result").textContent=err.message;}
   finally{submit.disabled=false;}
 };
@@ -56,6 +74,7 @@ function showLogin() {
   toggleRegistration(false);
   visible("login-section",true); visible("admin-section",false);visible("reader-section",false);
   visible("logout",false);el("identity").textContent="未登录";
+  refreshRegistrationQuota();
 }
 async function enter() {
   const who=await api("/me"); study.user=who;
@@ -119,7 +138,8 @@ function renderReaderManager(doctors,info){
     const row=document.createElement("tr");
     for(const value of [doctor.username,doctor.display_name,
       ({junior:"初级",intermediate:"中级",senior:"高级"})[doctor.level]||"未设置",
-      doctor.registration_status==="pending"?"待审核":(doctor.enabled?"启用":"停用"),doctor.assigned,doctor.completed]){
+      doctor.registration_status==="placeholder"?"空闲槽位":(doctor.registration_status==="pending"?"待审核":(doctor.enabled?"启用":"停用")),
+      doctor.assigned,doctor.completed]){
       const td=document.createElement("td");td.textContent=String(value??"—");row.append(td);
     }
     const actions=document.createElement("td");actions.className="reader-actions";
@@ -130,8 +150,8 @@ function renderReaderManager(doctors,info){
       const form=el("reader-edit-form");
       form.elements.display_name.value=doctor.display_name;
       form.elements.level.value=doctor.level||"";
-      // Grade is locked once assigned or study locked; unassigned self-registered doctors can still set grade.
-      form.elements.level.disabled=info.status==="locked"||doctor.assigned>0;
+      // Grade is locked once assigned with an existing grade (or study locked); unset grade can still be filled in.
+      form.elements.level.disabled=info.status==="locked"||(!!doctor.level&&doctor.assigned>0);
       el("reader-edit-title").textContent="编辑医生 · "+doctor.username;
       visible("reader-edit-panel",true);
     };
@@ -156,6 +176,19 @@ function renderReaderManager(doctors,info){
         visible("reader-transfer-panel",true);
       };
       actions.append(transfer);
+    }
+    if(doctor.registration_status!=="placeholder"&&doctor.assigned>0&&!doctor.opened&&!doctor.completed&&info.status!=="locked"){
+      const release=document.createElement("button");release.type="button";release.className="danger-outline";
+      release.textContent="释放槽位";
+      release.onclick=async()=>{
+        if(!confirm("释放 "+doctor.username+" 的 "+doctor.assigned+" 例未开始任务回空闲槽位，并删除该误注册账号？"))return;
+        try{
+          const res=await api("/admin/readers/"+doctor.id+"/release",{method:"POST"});
+          closeReaderEditors();await refreshAdmin();
+          message("已将 "+res.tasks+" 例任务退回空闲槽位 "+res.slot+"，下一个注册医生将自动领取");
+        }catch(err){message(err.message,true);}
+      };
+      actions.append(release);
     }
     const pw=document.createElement("button");pw.type="button";pw.className="quiet";
     pw.textContent="重置密码";pw.onclick=()=>{
