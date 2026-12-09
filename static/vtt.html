@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>评阅系统</title>
-  <link rel="stylesheet" href="/static/vtt.css?v=2" />
+  <title>医学视觉图灵测试平台</title>
+  <link rel="stylesheet" href="/static/vtt.css?v=3" />
 </head>
 <body>
   <!-- Login View -->
   <div id="loginView" class="login-wrap">
     <div class="login-card">
-      <h1 id="authCardTitle">账号登录</h1>
+      <h1 id="authCardTitle">医学视觉图灵测试平台</h1>
       <form id="loginForm">
         <div class="field">
           <label for="username">账号</label>
@@ -56,8 +56,8 @@
   <div id="readerView" class="app-shell hidden">
     <div class="topbar">
       <div class="topbar-left">
-        <span class="topbar-title">盲法图像质量与真伪评估（VTT）</span>
-        <span id="caseCodeBadge" class="badge">CASE</span>
+        <span class="topbar-title">医学视觉图灵测试平台</span>
+        <span id="caseCodeBadge" class="badge">待开始</span>
         <span id="progressText" class="badge">0 / —</span>
         <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
       </div>
@@ -67,7 +67,20 @@
       </div>
     </div>
 
-    <div id="readerActive" class="reader-split">
+    <div id="readerIntro" class="intro-wrap">
+      <div class="intro-card">
+        <h2>待评阅任务概览</h2>
+        <p id="vttIntroSummary" class="intro-sub">正在读取任务数量…</p>
+        <div class="intro-stats">
+          <div class="intro-stat"><span>总任务数</span><strong id="vttIntroTotal">0</strong></div>
+          <div class="intro-stat"><span>已评阅</span><strong id="vttIntroSubmitted">0</strong></div>
+          <div class="intro-stat"><span>待评阅</span><strong id="vttIntroRemaining">0</strong></div>
+        </div>
+        <button id="vttStartBtn" class="btn btn-primary intro-start-btn" type="button" onclick="startVttReading()">开始评阅</button>
+      </div>
+    </div>
+
+    <div id="readerActive" class="reader-split hidden">
       <div class="viewport-wrap">
         <div class="zoom-tools">
           <button onclick="setZoom(0)">适应窗口</button>
@@ -125,7 +138,7 @@
   <div id="adminView" class="app-shell hidden">
     <div class="topbar">
       <div class="topbar-left">
-        <span class="topbar-title">Web4Syn VTT · 管理员控制台</span>
+        <span class="topbar-title">医学视觉图灵测试平台 · 管理员控制台</span>
         <span id="adminPackBadge" class="badge"></span>
       </div>
       <div style="display:flex;align-items:center;gap:10px;">
@@ -180,6 +193,6 @@
     </div>
   </div>
 
-  <script src="/static/vtt.js?v=5"></script>
+  <script src="/static/vtt.js?v=6"></script>
 </body>
 </html>

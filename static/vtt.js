@@ -42,7 +42,7 @@ async function refreshVttQuota() {
 }
 
 function toggleRegister(open) {
-  document.getElementById("authCardTitle").textContent = open ? "医生注册" : "账号登录";
+  document.getElementById("authCardTitle").textContent = open ? "医生注册" : "医学视觉图灵测试平台";
   document.getElementById("loginForm").classList.toggle("hidden", open);
   document.getElementById("showRegisterBtn").classList.toggle("hidden", open || !vttRegistrationOpen);
   document.getElementById("registerForm").classList.toggle("hidden", !open);
@@ -168,8 +168,44 @@ function enterApp() {
     const baseName = currentUser.display_name || currentUser.username;
     const label = currentUser.title ? `${baseName} (${currentUser.title})` : baseName;
     document.getElementById("readerNameBadge").textContent = label;
-    loadNextTask();
+    loadReaderIntro();
   }
+}
+
+async function loadReaderIntro() {
+  document.getElementById("readerIntro").classList.remove("hidden");
+  document.getElementById("readerActive").classList.add("hidden");
+  document.getElementById("readerDone").classList.add("hidden");
+  document.getElementById("caseCodeBadge").textContent = "待开始";
+  const res = await api("/api/vtt/tasks/summary");
+  const data = await readJsonSafe(res);
+  if (!res.ok) {
+    document.getElementById("vttIntroSummary").textContent = data.detail || "读取任务数量失败";
+    return;
+  }
+  const pct = data.total ? Math.round((data.submitted / data.total) * 100) : 0;
+  document.getElementById("progressFill").style.width = `${pct}%`;
+  document.getElementById("progressText").textContent = `已提交 ${data.submitted} / ${data.total}`;
+  document.getElementById("vttIntroTotal").textContent = String(data.total);
+  document.getElementById("vttIntroSubmitted").textContent = String(data.submitted);
+  document.getElementById("vttIntroRemaining").textContent = String(data.remaining);
+  const btn = document.getElementById("vttStartBtn");
+  if (data.remaining === 0) {
+    document.getElementById("vttIntroSummary").textContent = data.total
+      ? `全部 ${data.total} 例盲法评估已完成，感谢您的参与。`
+      : "当前暂无分配任务，请联系管理员。";
+    btn.classList.add("hidden");
+  } else {
+    document.getElementById("vttIntroSummary").textContent =
+      `总任务 ${data.total} 例 · 已评阅 ${data.submitted} 例 · 待评阅 ${data.remaining} 例`;
+    btn.textContent = data.submitted > 0 ? "继续评阅" : "开始评阅";
+    btn.classList.remove("hidden");
+  }
+}
+
+function startVttReading() {
+  document.getElementById("readerIntro").classList.add("hidden");
+  loadNextTask();
 }
 
 /* -------------------- Reader Flow -------------------- */
@@ -228,12 +264,14 @@ async function loadNextTask() {
     document.getElementById("caseCodeBadge").textContent = "全部完成";
     const doneTitle = document.getElementById("readerDoneTitle");
     if (doneTitle) doneTitle.textContent = data.total ? `全部 ${data.total} 例盲法评估已完成！` : "当前暂无分配任务";
+    document.getElementById("readerIntro").classList.add("hidden");
     document.getElementById("readerActive").classList.add("hidden");
     document.getElementById("readerDone").classList.remove("hidden");
     return;
   }
 
   currentTask = data.task;
+  document.getElementById("readerIntro").classList.add("hidden");
   document.getElementById("readerActive").classList.remove("hidden");
   document.getElementById("readerDone").classList.add("hidden");
   document.getElementById("caseCodeBadge").textContent = `${currentTask.public_code} · ${currentTask.phase}`;

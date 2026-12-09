@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>评阅系统</title>
-  <link rel="stylesheet" href="/static/rct.css?v=14">
+  <link rel="stylesheet" href="/static/rct.css?v=15">
 </head>
 <body>
 <header class="topbar">
@@ -152,9 +152,20 @@
   </section>
 
   <section id="reader-section" hidden>
-    <div id="reader-idle" class="card">
-      <div><span id="reader-summary"></span><span id="reader-idle-message"></span></div>
-      <button id="continue-button">开始 / 继续阅片</button>
+    <div id="reader-idle" class="card reader-intro">
+      <div class="reader-intro-head">
+        <h2>待评阅任务概览</h2>
+        <p id="reader-summary" class="hint">正在读取任务数量…</p>
+      </div>
+      <div class="reader-intro-stats">
+        <div class="intro-stat"><span>总任务数</span><strong id="intro-total">0</strong></div>
+        <div class="intro-stat"><span>已评阅</span><strong id="intro-completed">0</strong></div>
+        <div class="intro-stat"><span>待评阅</span><strong id="intro-remaining">0</strong></div>
+      </div>
+      <p id="reader-idle-message" class="hint"></p>
+      <div class="reader-intro-actions">
+        <button id="continue-button" type="button">开始评阅</button>
+      </div>
     </div>
     <section id="reading" hidden>
       <div class="reading-head">
@@ -247,5 +258,5 @@
   </section>
   <div id="notification" role="status" aria-live="polite"></div>
 </main>
-<script src="/static/rct.js?v=32" defer></script>
+<script src="/static/rct.js?v=33" defer></script>
 </body></html>

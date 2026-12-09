@@ -96,8 +96,7 @@ async function enter() {
   visible("admin-section",who.role==="admin");visible("reader-section",who.role==="reader");
   if(who.role==="admin") await refreshAdmin();
   else {
-    const queue=await refreshReader();
-    if(queue.remaining>0)await startNext();
+    await refreshReader();
   }
 }
 el("login-form").onsubmit=async event=>{
@@ -629,13 +628,21 @@ function startReadingTimer(){
 }
 async function refreshReader(){
   const data=await api("/tasks/summary");
-  el("reader-summary").textContent="已完成 "+data.completed+"/"+data.total+" · 剩余 "+data.remaining;
+  el("reader-summary").textContent="总任务 "+data.total+" 例 · 已评阅 "+data.completed+" 例 · 待评阅 "+data.remaining+" 例";
+  const tEl=el("intro-total"),cEl=el("intro-completed"),rEl=el("intro-remaining");
+  if(tEl)tEl.textContent=String(data.total);
+  if(cEl)cEl.textContent=String(data.completed);
+  if(rEl)rEl.textContent=String(data.remaining);
   const progressNode=el("reading-progress");
   if(progressNode)progressNode.textContent="已审阅 "+data.completed+" / "+data.total+" · 剩余 "+data.remaining;
   const empty=data.remaining===0;
   visible("reader-idle",empty||!study.task);
-  visible("continue-button",!empty);
-  el("reader-idle-message").textContent=empty?"已完成全部评阅任务。":"";
+  const btn=el("continue-button");
+  if(btn){
+    btn.textContent=data.completed>0?"继续评阅":"开始评阅";
+    visible("continue-button",!empty);
+  }
+  el("reader-idle-message").textContent=empty?(data.total>0?"已完成全部评阅任务，感谢您的参与。":"当前暂无已分配的评阅任务。"):"";
   return data;
 }
 // The viewer swaps complete, decoded phase groups in a single animation frame.
@@ -856,6 +863,8 @@ async function startNext(){
     const preReady=prefetched&&prefetched.loadedSlices>=preloadTargetFor(task.depth);
     if(!preReady)openPreloadWindow(task);
     const grid=el("phase-grid");grid.replaceChildren();
+    grid.classList.toggle("single",task.phases.length===1);
+    grid.classList.remove("focus");
     viewer.phaseImgs.clear();
     task.phases.forEach(phase=>{
       const pane=document.createElement("div");pane.className="phase";
