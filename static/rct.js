@@ -4,7 +4,14 @@ const study = { token: sessionStorage.getItem("rct-token"), user: null, task: nu
                 z: 0, lo: -160, hi: 240, images: new Map(), generation: 0, transforms: new Map(),
                 startTime: 0, elapsedMs: 0, paused: false, busy: false, expanded: null };
 
-function visible(id, show) { el(id).hidden = !show; }
+function visible(id, show) {
+  el(id).hidden = !show;
+  if(id==="reading"){
+    const meta=el("reading-meta-bar"),ctrl=el("reading-controls-bar");
+    if(meta)meta.hidden=!show;
+    if(ctrl)ctrl.hidden=!show;
+  }
+}
 function message(text, bad=false) {
   const node=el("notification"); node.textContent=text; node.className=bad?"error":"ok";
   clearTimeout(message.timer); message.timer=setTimeout(()=>node.textContent="",5500);
@@ -85,7 +92,7 @@ function showLogin() {
   clearPrefetchPool();
   stopReadingTimer();
   toggleRegistration(false);
-  visible("login-section",true); visible("admin-section",false);visible("reader-section",false);
+  visible("login-section",true); visible("admin-section",false);visible("reader-section",false);visible("reading",false);
   visible("logout",false);el("identity").textContent="未登录";
   refreshRegistrationQuota();
 }
