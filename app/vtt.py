@@ -101,6 +101,8 @@ def audit(c: sqlite3.Connection, actor_id: Optional[int], action: str, detail: d
 
 def init_vtt_db() -> None:
     with vtt_db() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
         c.executescript(
             """
             CREATE TABLE IF NOT EXISTS vtt_users (

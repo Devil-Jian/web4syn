@@ -252,22 +252,35 @@ async function loadNextTask() {
   document.getElementById("vttImage").src = currentObjectUrl;
 }
 
+function makeSubmissionKey() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return `${window.crypto.randomUUID()}-${Date.now()}`;
+  }
+  const bytes = new Uint8Array(16);
+  if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+    window.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex}-${Date.now()}`;
+}
+
 async function submitCurrent() {
   if (!currentTask || formState.source === null || formState.quality === null) return;
   const btn = document.getElementById("submitBtn");
   btn.disabled = true;
   document.getElementById("submitMsg").textContent = "";
   const pendingKey = `vtt_pending_${currentTask.id}`;
-  const freshPayload = {
-    submission_key: `${crypto.randomUUID()}-${Date.now()}`,
-    guessed_source: formState.source,
-    quality_score: Number(formState.quality),
-    confidence: formState.conf !== null ? Number(formState.conf) : null,
-  };
-  let payload = freshPayload;
   try {
+    const freshPayload = {
+      submission_key: makeSubmissionKey(),
+      guessed_source: formState.source,
+      quality_score: Number(formState.quality),
+      confidence: formState.conf !== null ? Number(formState.conf) : null,
+    };
     const saved = JSON.parse(sessionStorage.getItem(pendingKey) || "null");
-    if (saved) payload = saved;
+    const payload = saved || freshPayload;
     sessionStorage.setItem(pendingKey, JSON.stringify(payload));
     const res = await api(`/api/vtt/tasks/${currentTask.id}/submit`, {
       method: "POST",

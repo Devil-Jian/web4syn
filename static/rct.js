@@ -2,19 +2,35 @@
 const el = id => document.getElementById(id);
 const study = { token: sessionStorage.getItem("rct-token"), user: null, task: null,
                 z: 0, lo: -160, hi: 240, images: new Map(), generation: 0, transforms: new Map(),
-                startTime: 0, busy: false, expanded: null };
+                startTime: 0, elapsedMs: 0, paused: false, busy: false, expanded: null };
 
 function visible(id, show) { el(id).hidden = !show; }
 function message(text, bad=false) {
   const node=el("notification"); node.textContent=text; node.className=bad?"error":"ok";
   clearTimeout(message.timer); message.timer=setTimeout(()=>node.textContent="",5500);
 }
-async function api(path, {method="GET", body=null, binary=false, signal=null}={}) {
+async function api(path, {method="GET", body=null, binary=false, signal=null, timeoutMs=25000}={}) {
   const headers={};
   if(study.token) headers.Authorization="Bearer "+study.token;
   if(body!==null) headers["Content-Type"]="application/json";
-  const response=await fetch("/api/rct"+path,{method,headers,
-    body:body===null?undefined:JSON.stringify(body),cache:"no-store",signal});
+  const ctrl=new AbortController();
+  const onAbort=()=>ctrl.abort();
+  if(signal){
+    if(signal.aborted)ctrl.abort();
+    else signal.addEventListener("abort",onAbort,{once:true});
+  }
+  const timer=timeoutMs>0?setTimeout(()=>ctrl.abort(),timeoutMs):null;
+  let response;
+  try{
+    response=await fetch("/api/rct"+path,{method,headers,
+      body:body===null?undefined:JSON.stringify(body),cache:"no-store",signal:ctrl.signal});
+  }catch(err){
+    if(ctrl.signal.aborted&&(!signal||!signal.aborted))throw Error("请求超时，请检查网络连接");
+    throw err;
+  }finally{
+    if(timer!==null)clearTimeout(timer);
+    if(signal)signal.removeEventListener("abort",onAbort);
+  }
   if(!response.ok) {
     let detail="HTTP "+response.status;
     try { const data=await response.json(); detail=data.detail||detail; } catch {}
@@ -546,9 +562,61 @@ function stopReadingTimer(){
     readingTimerInterval=null;
   }
 }
+function getActiveReadingMs(){
+  if(!study.task)return 0;
+  if(study.paused||!study.startTime)return study.elapsedMs;
+  return study.elapsedMs+Math.max(0,Date.now()-study.startTime);
+}
+function syncPauseUI(){
+  const pauseBtn=el("pause-reading-btn");
+  const resumeBtn=el("resume-reading-btn");
+  const overlay=el("reading-pause-overlay");
+  const badge=el("timer-badge");
+  if(!pauseBtn||!resumeBtn||!overlay)return;
+  const canPause=Boolean(study.task&&!viewer.preloadOpen);
+  if(!canPause){
+    pauseBtn.hidden=false;pauseBtn.disabled=true;
+    resumeBtn.hidden=true;overlay.hidden=true;
+    badge?.classList.remove("paused");
+    return;
+  }
+  pauseBtn.disabled=false;
+  pauseBtn.hidden=study.paused;
+  resumeBtn.hidden=!study.paused;
+  overlay.hidden=!study.paused;
+  if(badge){
+    if(study.paused){
+      badge.textContent="已暂停";
+      badge.classList.add("paused");
+      badge.hidden=false;
+    }else{
+      badge.classList.remove("paused");
+      badge.hidden=true;
+    }
+  }
+}
+function pauseReading(){
+  if(!study.task||viewer.preloadOpen||study.paused)return;
+  study.elapsedMs=getActiveReadingMs();
+  study.startTime=0;
+  study.paused=true;
+  stopReadingTimer();
+  updateReadingTimer();
+  syncPauseUI();
+}
+function resumeReading(){
+  if(!study.task||viewer.preloadOpen||!study.paused)return;
+  study.paused=false;
+  study.startTime=Date.now();
+  syncPauseUI();
+  startReadingTimer();
+}
+el("pause-reading-btn").onclick=pauseReading;
+el("resume-reading-btn").onclick=resumeReading;
+el("resume-overlay-btn").onclick=resumeReading;
 function updateReadingTimer(){
-  if(!study.task||!study.startTime)return;
-  const seconds=Math.max(0,Math.floor((Date.now()-study.startTime)/1000));
+  if(!study.task)return;
+  const seconds=Math.max(0,Math.floor(getActiveReadingMs()/1000));
   const minutes=Math.floor(seconds/60);
   const hours=Math.floor(minutes/60);
   const time=hours>0
@@ -556,7 +624,7 @@ function updateReadingTimer(){
     :[minutes,seconds%60].map(n=>String(n).padStart(2,"0")).join(":");
   el("reading-elapsed").textContent=time;
 }
-document.addEventListener("visibilitychange",()=>{if(!document.hidden)updateReadingTimer();});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!study.paused)updateReadingTimer();});
 function startReadingTimer(){
   stopReadingTimer();
   updateReadingTimer();
@@ -565,6 +633,8 @@ function startReadingTimer(){
 async function refreshReader(){
   const data=await api("/tasks/summary");
   el("reader-summary").textContent="已完成 "+data.completed+"/"+data.total+" · 剩余 "+data.remaining;
+  const progressNode=el("reading-progress");
+  if(progressNode)progressNode.textContent="已审阅 "+data.completed+" / "+data.total+" · 剩余 "+data.remaining;
   const empty=data.remaining===0;
   visible("reader-idle",empty||!study.task);
   visible("continue-button",!empty);
@@ -579,9 +649,9 @@ const DECODED_BUDGET=128*1024*1024;
 const COMPRESSED_BUDGET=256*1024*1024;
 // Each reader owns one ephemeral CASE cache. Nothing persists between cases.
 const viewer={
-  cache:new Map(), compressed:new Map(), pending:new Map(),
-  shown:null,frame:null,prefetchTimer:null,wheel:0,wheelFrame:null,
-  wheelAt:0,sliceEpoch:0,direction:1,
+  cache:new Map(), compressed:new Map(), pending:new Map(), phaseImgs:new Map(),
+  shown:null,frame:null,prefetchTimer:null,retryTimer:null,wheel:0,wheelFrame:null,
+  wheelAt:0,sliceEpoch:0,direction:1,volumeRetries:0,
   abortController:new AbortController(),
   volumeAvailable:true,volumeState:"idle",volumeLoadedSlices:0,
   volumeSliceWaiters:new Map(),urgentSlices:new Map(),
@@ -634,8 +704,10 @@ function openPreloadWindow(task){
   visible("preload-backdrop",true);
   el("diagnosis-card").classList.add("is-loading");
   el("reading-elapsed").textContent="00:00";
+  el("timer-badge").classList.remove("paused");
   el("timer-badge").textContent="等待影像就绪后计时";
   visible("timer-badge",true);
+  syncPauseUI();
 }
 function updatePreloadProgress(task){
   if(!viewer.preloadOpen)return;
@@ -702,7 +774,10 @@ function enterReadingWorkspace(task){
   visible("preload-backdrop",false);
   el("diagnosis-card").classList.remove("is-loading");
   visible("timer-badge",false);
+  study.elapsedMs=0;
+  study.paused=false;
   study.startTime=Date.now();
+  syncPauseUI();
   startReadingTimer();
   updateVolumeStatusBar(task);
 }
@@ -740,8 +815,11 @@ function discardImages(){
   if(viewer.frame!==null)cancelAnimationFrame(viewer.frame);
   if(viewer.wheelFrame!==null)cancelAnimationFrame(viewer.wheelFrame);
   clearTimeout(viewer.prefetchTimer);
-  viewer.frame=null;viewer.wheelFrame=null;viewer.wheel=0;viewer.shown=null;
+  clearTimeout(viewer.retryTimer);
+  viewer.frame=null;viewer.wheelFrame=null;viewer.retryTimer=null;viewer.wheel=0;viewer.shown=null;
+  viewer.volumeRetries=0;
   viewer.pending.clear();
+  viewer.phaseImgs.clear();
   wakeAllSliceWaiters();
   viewer.urgentSlices.clear();
   viewer.volumeAvailable=true;viewer.volumeState="idle";viewer.volumeLoadedSlices=0;
@@ -758,6 +836,8 @@ function discardImages(){
   viewer.singleQueue=[];viewer.singleStarted.clear();viewer.singleActive=0;
   viewer.direction=1;
   study.images.clear();study.expanded=null;study.transforms.clear();
+  study.elapsedMs=0;study.paused=false;
+  syncPauseUI();
 }
 async function startNext(){
   if(study.busy)return;
@@ -770,20 +850,23 @@ async function startNext(){
     const prefetched=prefetchPool.get(task.id)||null;
     if(prefetched)prefetchPool.delete(task.id);
     study.task=task;study.z=Math.floor(task.depth/2);study.lo=-160;study.hi=240;
-    study.startTime=0;
+    study.startTime=0;study.elapsedMs=0;study.paused=false;
     stopReadingTimer();
+    syncPauseUI();
     el("case-number").textContent=task.public_code;
     el("diagnosis-form").reset();syncDiagnosisFields();
     visible("reading",true);visible("reader-idle",false);
     const preReady=prefetched&&prefetched.loadedSlices>=preloadTargetFor(task.depth);
     if(!preReady)openPreloadWindow(task);
     const grid=el("phase-grid");grid.replaceChildren();
+    viewer.phaseImgs.clear();
     task.phases.forEach(phase=>{
       const pane=document.createElement("div");pane.className="phase";
       pane.dataset.phase=phase;
       const heading=document.createElement("span");heading.textContent=phase;
       const img=document.createElement("img");img.alt=phase+" CT";
       img.draggable=false;
+      viewer.phaseImgs.set(phase,img);
       pane.append(heading,img);
       pane.addEventListener("dblclick",event=>{
         event.preventDefault();
@@ -1015,28 +1098,38 @@ function createVolumeEntry(task){
 function streamW4VInto(entry,url){
   const task=entry.task;
   (async()=>{
+    let stallTimer=null;
+    let stalled=false;
+    const armStall=()=>{
+      clearTimeout(stallTimer);
+      stallTimer=setTimeout(()=>{stalled=true;entry.abortController.abort();},15000);
+    };
     try{
+      armStall();
       const response=await fetch(url,{
         headers:{Authorization:"Bearer "+study.token},
         cache:"no-store",signal:entry.abortController.signal
       });
       if(response.status===401){
+        clearTimeout(stallTimer);
         entry.state="error";
         if(entry.onUnauthorized)entry.onUnauthorized();
         return;
       }
       if(response.status===404||response.status===405||response.status===422||response.status===501||!response.body){
+        clearTimeout(stallTimer);
         entry.state="fallback";
         if(entry.onFallback)entry.onFallback();
         return;
       }
       if(!response.ok){
+        clearTimeout(stallTimer);
         let detail="HTTP "+response.status;
         try{const body=await response.json();if(body?.detail)detail+=": "+body.detail;}catch{}
         throw Error(detail);
       }
       entry.totalBytes=Number(response.headers.get("Content-Length")||0);
-      const stream=makeStreamReader(response.body.getReader(),n=>{entry.bytes+=n;});
+      const stream=makeStreamReader(response.body.getReader(),n=>{entry.bytes+=n;armStall();});
       const prefix=await stream.readExact(8);
       if(prefix[0]!==87||prefix[1]!==52||prefix[2]!==86||prefix[3]!==49)
         throw Error("Invalid W4V magic");
@@ -1060,13 +1153,15 @@ function streamW4VInto(entry,url){
           if(entry.onSlice)entry.onSlice(fr.z,header.phases);
         }
       }
+      clearTimeout(stallTimer);
       if(entry.abortController.signal.aborted)return;
       entry.state="done";
       if(entry.onDone)entry.onDone();
     }catch(err){
-      if(entry.abortController.signal.aborted||err?.name==="AbortError")return;
+      clearTimeout(stallTimer);
+      if(!stalled&&(entry.abortController.signal.aborted||err?.name==="AbortError"))return;
       entry.state="error";
-      if(entry.onError)entry.onError(err);
+      if(entry.onError)entry.onError(stalled?Error("传输停滞超时"):err);
     }
   })();
 }
@@ -1116,6 +1211,18 @@ function bindActiveVolumeEntry(entry,task,epoch){
   entry.onError=err=>{
     if(epoch!==study.generation||task!==study.task)return;
     if(!viewer.preloadEntered){
+      if(viewer.volumeRetries<2){
+        viewer.volumeRetries++;
+        const delay=viewer.volumeRetries*800;
+        el("preload-note").textContent="网络波动，正在自动重连（"+viewer.volumeRetries+"/2）…";
+        clearTimeout(viewer.retryTimer);
+        viewer.retryTimer=setTimeout(()=>{
+          viewer.retryTimer=null;
+          if(epoch!==study.generation||task!==study.task||viewer.preloadEntered)return;
+          startVolumeStream(task,epoch);
+        },delay);
+        return;
+      }
       viewer.volumeState="error";
       wakeAllSliceWaiters();
       showPreloadError(err.message||"网络错误");
@@ -1143,6 +1250,7 @@ function adoptPrefetchedVolume(entry,task,epoch){
     viewer.volumeState="done";
     enterReadingWorkspace(task);
     updateVolumeStatusBar(task);
+    warmDecodeNeighbors(task,study.z,epoch);
     pumpUpcomingPrefetch();
     return;
   }
@@ -1203,6 +1311,7 @@ async function pumpUpcomingPrefetch(){
 el("preload-retry").onclick=()=>{
   if(!study.task)return;
   const task=study.task;
+  viewer.volumeRetries=0;
   viewer.volumeAvailable=true;
   openPreloadWindow(task);
   startVolumeStream(task,study.generation);
@@ -1295,6 +1404,21 @@ function pumpCasePrefetch(task,epoch){
     });
   }
 }
+function warmDecodeNeighbors(task,centerZ,epoch){
+  // Pre-decode adjacent slices already in local compressed memory so wheel scrolling stays 60fps.
+  const dir=viewer.direction||1;
+  const offsets=[dir,2*dir,3*dir,-dir];
+  for(const d of offsets){
+    const nz=centerZ+d;
+    if(nz<0||nz>=task.depth)continue;
+    for(const phase of task.phases){
+      const key=imageKey(phase,nz,task);
+      if(!viewer.cache.has(key)&&!viewer.pending.has(key)&&viewer.compressed.has(key)){
+        cachedSlice(task,phase,nz,epoch).catch(()=>{});
+      }
+    }
+  }
+}
 async function renderImages(){
   if(!study.task)return;
   const epoch=study.generation,request=++viewer.sliceEpoch;
@@ -1332,14 +1456,14 @@ async function renderImages(){
     viewer.frame=null;
     if(epoch!==study.generation||task!==study.task||request!==viewer.sliceEpoch)return;
     for(const {value:{phase,item}} of phaseImages){
-      const img=[...document.querySelectorAll("#phase-grid .phase")]
-        .find(node=>node.dataset.phase===phase)?.querySelector("img");
+      const img=viewer.phaseImgs.get(phase);
       if(img&&img.src!==item.url)img.src=item.url;
     }
     viewer.shown=z;
     if(!viewer.preloadEntered&&!viewer.volumeAvailable){
       enterReadingWorkspace(task);
     }
+    warmDecodeNeighbors(task,z,epoch);
     trimImageCache(task);
     scheduleCasePrefetch();
   });
@@ -1359,8 +1483,7 @@ function transformFor(phase){
   return study.transforms.get(phase);
 }
 function applyTransform(phase){
-  const pane=[...document.querySelectorAll(".phase")].find(node=>node.dataset.phase===phase);
-  const img=pane?.querySelector("img");if(!img)return;
+  const img=viewer.phaseImgs.get(phase);if(!img)return;
   const t=transformFor(phase);
   img.style.transform="translate("+t.x+"px, "+t.y+"px) scale("+t.zoom+")";
 }
@@ -1371,7 +1494,7 @@ function setZoom(phase,value){
   applyTransform(phase);
 }
 el("phase-grid").addEventListener("wheel",e=>{
-  if(!study.task||el("reading").hidden)return;
+  if(!study.task||el("reading").hidden||study.paused)return;
   e.preventDefault();
   const pane=e.target.closest(".phase");
   if(e.ctrlKey||e.metaKey||e.shiftKey){
@@ -1394,7 +1517,7 @@ el("phase-grid").addEventListener("wheel",e=>{
   });
 },{passive:false});
 document.addEventListener("keydown",e=>{
-  if(!study.task||el("reading").hidden||["INPUT","TEXTAREA","SELECT"].includes(document.activeElement?.tagName))return;
+  if(!study.task||el("reading").hidden||study.paused||["INPUT","TEXTAREA","SELECT"].includes(document.activeElement?.tagName))return;
   if(e.key==="ArrowUp"||e.key==="ArrowDown"){e.preventDefault();moveSlice(e.key==="ArrowDown"?1:-1);}
 });
 function syncDiagnosisFields(){
@@ -1410,9 +1533,21 @@ function syncDiagnosisFields(){
   }
 }
 el("diagnosis-form").querySelectorAll('input[name="lesion_visible"]').forEach(r=>r.onchange=syncDiagnosisFields);
+function makeSubmissionKey(){
+  if(window.crypto&&typeof window.crypto.randomUUID==="function"){
+    return window.crypto.randomUUID()+"-"+Date.now();
+  }
+  const bytes=new Uint8Array(16);
+  if(window.crypto&&typeof window.crypto.getRandomValues==="function"){
+    window.crypto.getRandomValues(bytes);
+  }else{
+    for(let i=0;i<bytes.length;i++)bytes[i]=Math.floor(Math.random()*256);
+  }
+  return Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("")+"-"+Date.now();
+}
 el("diagnosis-form").onsubmit=async e=>{
   e.preventDefault();
-  if(!study.task||study.busy||viewer.preloadOpen)return;
+  if(!study.task||study.busy||viewer.preloadOpen||study.paused)return;
   const values=formData(e.currentTarget);
   if(values.lesion_visible==="yes"&&
      (!values.lesion_nature||!values.diagnosis)){
@@ -1422,18 +1557,18 @@ el("diagnosis-form").onsubmit=async e=>{
     message("请完成诊断信心评分",true);return;
   }
   study.busy=true;el("submit-button").disabled=true;
-  const payload={
-    submission_key: crypto.randomUUID()+"-"+Date.now(),
-    lesion_visible:values.lesion_visible,
-    lesion_nature:values.lesion_nature||null,
-    diagnosis:values.diagnosis||null,
-    diagnostic_confidence:Number(values.diagnostic_confidence),
-    client_active_seconds:Math.max(0,(Date.now()-study.startTime)/1000)
-  };
   const id=study.task.id;
   // Preserve the exact key and answer for idempotent retry on network failure.
   const key="rct-pending-"+id;
   try{
+    const payload={
+      submission_key: makeSubmissionKey(),
+      lesion_visible:values.lesion_visible,
+      lesion_nature:values.lesion_nature||null,
+      diagnosis:values.diagnosis||null,
+      diagnostic_confidence:Number(values.diagnostic_confidence),
+      client_active_seconds:Math.max(0,getActiveReadingMs()/1000)
+    };
     const pending=JSON.parse(sessionStorage.getItem(key)||"null");
     const submitted=pending||payload;
     sessionStorage.setItem(key,JSON.stringify(submitted));

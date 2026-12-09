@@ -120,7 +120,7 @@ def load_arm_manifest(root: Path | None = None) -> dict[str, str]:
 
 
 @functools.lru_cache(maxsize=2048)
-def _read_header_cached(path_str: str, mtime_ns: int, size: int) -> tuple[dict, int]:
+def _read_header_cached(path_str: str, mtime_ns: int, size: int) -> tuple[dict, int, dict[int, list[tuple[int, int, int]]]]:
     with open(path_str, "rb") as f:
         prefix = f.read(8)
         if len(prefix) != 8 or prefix[:4] != MAGIC:
@@ -141,44 +141,62 @@ def _read_header_cached(path_str: str, mtime_ns: int, size: int) -> tuple[dict, 
             not isinstance(phases, list) or not phases or
             not isinstance(frames, list) or len(frames) != depth * len(phases)):
         raise ValueError("Corrupt W4V header")
+    by_z: dict[int, list[tuple[int, int, int]]] = {}
+    for fr in frames:
+        by_z.setdefault(fr["z"], []).append((fr["p"], fr["o"], fr["l"]))
+    for entries in by_z.values():
+        entries.sort(key=lambda item: item[0])
     payload_offset = 8 + header_len
-    return header, payload_offset
+    return header, payload_offset, by_z
 
 
 def read_header(path: Path) -> tuple[dict, int]:
     stat = path.stat()
-    return _read_header_cached(str(path), stat.st_mtime_ns, stat.st_size)
+    header, payload_offset, _ = _read_header_cached(str(path), stat.st_mtime_ns, stat.st_size)
+    return header, payload_offset
 
 
-def validate_w4v_for_arm(path: Path, arm: str, expected_depth: int | None = None) -> tuple[dict, int]:
-    header, payload_offset = read_header(path)
+def _validate_w4v_indexed(path: Path, arm: str, expected_depth: int | None = None):
+    stat = path.stat()
+    header, payload_offset, by_z = _read_header_cached(str(path), stat.st_mtime_ns, stat.st_size)
     expected_phases = list(arm_phases(arm))
     if header.get("phases") != expected_phases:
         raise ValueError(f"W4V phases mismatch for arm {arm}: {header.get('phases')}")
     if expected_depth is not None and header.get("depth") != expected_depth:
         raise ValueError(f"W4V depth mismatch: expected {expected_depth}, got {header.get('depth')}")
+    return header, payload_offset, by_z
+
+
+def validate_w4v_for_arm(path: Path, arm: str, expected_depth: int | None = None) -> tuple[dict, int]:
+    header, payload_offset, _ = _validate_w4v_indexed(path, arm, expected_depth)
     return header, payload_offset
 
 
 def read_slice_frames(path: Path, arm: str, z: int) -> tuple[str, list[tuple[str, int, bytes]]]:
-    """Read all authorized phases for a single z slice directly by byte offset."""
-    header, payload_offset = validate_w4v_for_arm(path, arm)
+    """Read all authorized phases for a single z slice directly by byte offset (O(1) lookup)."""
+    return read_slice_range(path, arm, z, z + 1)
+
+
+def read_slice_range(path: Path, arm: str, start: int, end: int) -> tuple[str, list[tuple[str, int, bytes]]]:
+    """Read contiguous slices [start, end) directly from .w4v in a single file open."""
+    header, payload_offset, by_z = _validate_w4v_indexed(path, arm)
     depth = header["depth"]
-    if not (0 <= z < depth):
+    if not (0 <= start < end <= depth):
         raise IndexError("Slice index out of range")
     phases = header["phases"]
-    targets = [fr for fr in header["frames"] if fr["z"] == z]
-    if len(targets) != len(phases):
-        raise ValueError("Incomplete W4V slice")
-    targets.sort(key=lambda fr: fr["p"])
+    n_phases = len(phases)
     out: list[tuple[str, int, bytes]] = []
     with open(path, "rb") as f:
-        for fr in targets:
-            f.seek(payload_offset + fr["o"])
-            data = f.read(fr["l"])
-            if len(data) != fr["l"]:
-                raise ValueError("Truncated W4V frame payload")
-            out.append((phases[fr["p"]], z, data))
+        for z in range(start, end):
+            targets = by_z.get(z)
+            if not targets or len(targets) != n_phases:
+                raise ValueError("Incomplete W4V slice")
+            for p_idx, offset, length in targets:
+                f.seek(payload_offset + offset)
+                data = f.read(length)
+                if len(data) != length:
+                    raise ValueError("Truncated W4V frame payload")
+                out.append((phases[p_idx], z, data))
     return header.get("mime", "image/webp"), out
 
 

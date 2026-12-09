@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>评阅系统</title>
-  <link rel="stylesheet" href="/static/rct.css?v=13">
+  <link rel="stylesheet" href="/static/rct.css?v=14">
 </head>
 <body>
 <header class="topbar">
@@ -160,10 +160,24 @@
     </div>
     <section id="reading" hidden>
       <div class="reading-head">
-        <strong id="case-number">CASE-</strong>
-        <span class="reading-timer"><span id="timer-badge" class="timer-badge" hidden></span>评阅时间 <strong id="reading-elapsed">00:00</strong></span>
+        <div class="reading-case-meta">
+          <strong id="case-number">CASE-</strong>
+          <span id="reading-progress" class="reading-progress">已审阅 0 / 0 · 剩余 0</span>
+        </div>
+        <div class="reading-controls">
+          <span class="reading-timer"><span id="timer-badge" class="timer-badge" hidden></span>评阅时间 <strong id="reading-elapsed">00:00</strong></span>
+          <button type="button" id="pause-reading-btn" class="quiet reading-action-btn">暂停审阅</button>
+          <button type="button" id="resume-reading-btn" class="reading-action-btn" hidden>开始审阅</button>
+        </div>
       </div>
       <div class="reading-layout">
+        <div id="reading-pause-overlay" class="pause-overlay" hidden role="dialog" aria-modal="true" aria-label="审阅已暂停">
+          <div class="pause-card">
+            <h3>审阅已暂停</h3>
+            <p class="hint">计时器已暂停，当前病例与已填写选项均已保留。</p>
+            <button type="button" id="resume-overlay-btn">开始审阅</button>
+          </div>
+        </div>
         <div class="image-panel">
           <div id="phase-grid" class="phase-grid"></div>
           <div class="slice-controls-inline" aria-label="切片切换">
@@ -235,5 +249,5 @@
   </section>
   <div id="notification" role="status" aria-live="polite"></div>
 </main>
-<script src="/static/rct.js?v=28" defer></script>
+<script src="/static/rct.js?v=31" defer></script>
 </body></html>

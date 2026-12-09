@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app import volume_pack
@@ -90,6 +90,8 @@ def audit(c, who, action, detail):
 
 def initialize():
     with database() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA synchronous=NORMAL")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS rct_users (
             id INTEGER PRIMARY KEY,
@@ -1209,14 +1211,12 @@ def image_volume(task_id: int, prefetch: bool = False, user=Depends(reader)):
         raise HTTPException(422, str(exc)[:120])
     try:
         volume_pack.validate_w4v_for_arm(w4v_path, arm, expected_depth=depth)
-        file_size = w4v_path.stat().st_size
     except (ValueError, OSError) as exc:
         raise HTTPException(422, f"Invalid volume pack: {str(exc)[:120]}")
-    return StreamingResponse(
-        _stream_file(w4v_path),
+    return FileResponse(
+        w4v_path,
         media_type="application/octet-stream",
         headers={
-            "Content-Length": str(file_size),
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         },
@@ -1279,11 +1279,21 @@ def image_batch(task_id: int, start: int, end: int,
         dataset="ncct" if task["arm"]=="NCCT" else (
             "syn_cect" if task["arm"]=="AI" else "real_cect")
         filename=task["pack_filename"]
-    try:
-        images=render_batch(filename,dataset,phases,start,end,lo,hi)
-    except (ValueError,KeyError,IndexError,OSError,TypeError) as exc:
-        raise HTTPException(422,f"Unable to render batch: {str(exc)[:120]}")
-    manifest={"version":1,"images":[]}
+        arm=task["arm"]
+    mime="image/png"
+    images=None
+    if volume_pack.W4V_ROOT is not None and lo==-160 and hi==240:
+        try:
+            w4v_path=volume_pack.resolve_w4v(filename)
+            mime,images=volume_pack.read_slice_range(w4v_path,arm,start,end)
+        except (FileNotFoundError,ValueError,IndexError,OSError):
+            images=None
+    if images is None:
+        try:
+            images=render_batch(filename,dataset,phases,start,end,lo,hi)
+        except (ValueError,KeyError,IndexError,OSError,TypeError) as exc:
+            raise HTTPException(422,f"Unable to render batch: {str(exc)[:120]}")
+    manifest={"version":1,"mime":mime,"images":[]}
     offset=0
     chunks=[]
     for phase,z,png in images:
