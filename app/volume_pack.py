@@ -25,7 +25,7 @@ MAGIC = b"W4V1"
 VALID_ARMS = ("NCCT", "AI", "REAL")
 _W4V_ENV = os.getenv("WEB4SYN_W4V_PACKS_ROOT", "").strip()
 W4V_ROOT: Path | None = Path(_W4V_ENV).resolve() if _W4V_ENV else None
-_MANIFEST_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+_MANIFEST_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
 
 
 def arm_phases(arm: str) -> tuple[str, ...]:
@@ -73,31 +73,50 @@ def resolve_w4v(pack_filename: str, root: Path | None = None) -> Path:
     return path
 
 
-def load_arm_manifest(root: Path | None = None) -> dict[str, str]:
-    """Load filename -> arm mapping from arm_manifest.csv under W4V root."""
+def load_manifest_rows(root: Path | None = None) -> list[dict]:
+    """Load validated rows from arm_manifest.csv under W4V root (mtime-cached)."""
     base = W4V_ROOT if root is None else root
     if base is None:
-        return {}
+        return []
     manifest = base / "arm_manifest.csv"
     if not manifest.is_file() or manifest.is_symlink():
-        return {}
+        return []
     stat = manifest.stat()
     key = str(manifest)
     cached = _MANIFEST_CACHE.get(key)
     if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
         return cached[2]
-    mapping: dict[str, str] = {}
+    rows: list[dict] = []
+    seen: set[str] = set()
     with manifest.open("r", encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             fn = (row.get("pack_filename") or "").strip()
             arm = (row.get("arm") or "").strip()
             if not fn or arm not in VALID_ARMS:
                 raise ValueError(f"Invalid manifest row: {row}")
-            if fn in mapping:
+            if fn in seen:
                 raise ValueError(f"Duplicate manifest entry: {fn}")
-            mapping[fn] = arm
-    _MANIFEST_CACHE[key] = (stat.st_mtime_ns, stat.st_size, mapping)
-    return mapping
+            seen.add(fn)
+            code = (row.get("patient_code") or Path(fn).stem).strip()
+            center = (row.get("center") or "GX").strip() or "GX"
+            label = (row.get("label_type") or row.get("tri_class") or "").strip() or None
+            depth_raw = (row.get("depth") or "").strip()
+            depth = int(depth_raw) if depth_raw else None
+            rows.append({
+                "pack_filename": fn,
+                "patient_code": code,
+                "center": center,
+                "arm": arm,
+                "label_type": label,
+                "depth": depth,
+            })
+    _MANIFEST_CACHE[key] = (stat.st_mtime_ns, stat.st_size, rows)
+    return rows
+
+
+def load_arm_manifest(root: Path | None = None) -> dict[str, str]:
+    """Load filename -> arm mapping from arm_manifest.csv under W4V root."""
+    return {row["pack_filename"]: row["arm"] for row in load_manifest_rows(root)}
 
 
 @functools.lru_cache(maxsize=2048)

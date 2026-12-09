@@ -1310,6 +1310,17 @@ def image_slice(task_id: int, phase: str, z: int, lo: float = -160, hi: float = 
         modality = "ncct" if phase == "NCCT" else (
             "syn_cect" if task["arm"] == "AI" else "real_cect")
         filename = task["pack_filename"]
+        arm = task["arm"]
+    # In W4V-only cloud mode (no HDF5 mounted), serve single-slice fallback directly from .w4v.
+    if volume_pack.W4V_ROOT is not None and lo == -160 and hi == 240:
+        try:
+            w4v_path = volume_pack.resolve_w4v(filename)
+            mime, frames = volume_pack.read_slice_frames(w4v_path, arm, z)
+            for ph, _, raw in frames:
+                if ph == phase:
+                    return Response(raw, media_type=mime, headers={"Cache-Control": "private, no-store"})
+        except (FileNotFoundError, ValueError, IndexError, OSError):
+            pass
     try:
         pixels = render(encode(filename, modality, z, phase), lo, hi)
     except (ValueError, KeyError, IndexError, OSError, TypeError) as exc:

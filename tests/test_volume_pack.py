@@ -270,3 +270,75 @@ def test_upcoming_two_case_prefetch_window_security_and_timing(tmp_path, monkeyp
             rows = c.execute("SELECT id,status,opened_at FROM rct_tasks WHERE id IN (?,?)",
                              (next1_id, next2_id)).fetchall()
         assert all(r["status"] == "assigned" and r["opened_at"] is None for r in rows)
+
+
+def test_cloud_w4v_only_mode_runs_end_to_end_without_hdf5(tmp_path, monkeypatch):
+    """Cloud deployment with ONLY .w4v + arm_manifest.csv and zero HDF5 files on disk."""
+    tmp_base = tmp_path / "tmp_h5_base"
+    tmp_syn = tmp_path / "tmp_h5_syn"
+    w4v_root = tmp_path / "w4v_only"
+    empty_h5_root = tmp_path / "empty_packs"
+    for d in (tmp_base, tmp_syn, w4v_root, empty_h5_root):
+        d.mkdir()
+
+    # Build 9 pre-packed .w4v files first, then completely detach from HDF5.
+    monkeypatch.setattr(h5_source, "ROOT", tmp_base.resolve())
+    monkeypatch.setattr(h5_source, "SYN_ROOT", tmp_syn.resolve())
+    manifest_rows = []
+    for i in range(9):
+        arm = ("NCCT", "AI", "REAL")[i % 3]
+        fn = f"CLOUD{i:02d}.h5"
+        _make_pair(tmp_base, tmp_syn, fn, depth=5, label=("恶性", "良性", "正常")[i % 3])
+        volume_pack.build_w4v(fn, arm, w4v_root / volume_pack.w4v_filename(fn), quality=90)
+        manifest_rows.append({
+            "patient_code": fn[:-3], "pack_filename": fn, "center": "GX",
+            "depth": 5, "tri_class": ("恶性", "良性", "正常")[i % 3], "arm": arm,
+        })
+    with (w4v_root / "arm_manifest.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["patient_code", "pack_filename", "center", "depth", "tri_class", "arm"])
+        writer.writeheader()
+        writer.writerows(manifest_rows)
+
+    # Point h5_source to an empty /packs directory (exact Docker image state) and SYN_ROOT=None.
+    monkeypatch.setattr(h5_source, "ROOT", empty_h5_root.resolve())
+    monkeypatch.setattr(h5_source, "SYN_ROOT", None)
+    monkeypatch.setattr(volume_pack, "W4V_ROOT", w4v_root.resolve())
+    monkeypatch.setattr(rct, "DATABASE", tmp_path / "cloud.sqlite")
+    monkeypatch.setenv("WEB4SYN_RCT_ADMIN_PASSWORD", "cloud-admin-password-12345")
+    rct.initialize()
+    dataset_manager.init_dataset_tables()
+
+    app = FastAPI()
+    app.include_router(rct.router)
+    app.include_router(dataset_manager.router)
+    with TestClient(app) as client:
+        admin_tok = client.post("/api/rct/auth/login", json={
+            "username": "admin", "password": "cloud-admin-password-12345"
+        }).json()["token"]
+        admin_h = {"Authorization": "Bearer " + admin_tok}
+
+        assert dataset_manager.run_scan()
+        st = client.get("/api/rct/admin/dataset/status", headers=admin_h).json()
+        assert st["mode"] == "w4v_only"
+        assert st["counts"]["included"] == 9 and st["counts"]["unreadable"] == 0
+
+        # Pre-publish 9 fixed slots and let a doctor self-register and read purely from .w4v
+        assert client.post("/api/rct/admin/readers/placeholders", headers=admin_h, json={"target_total": 9}).status_code == 200
+        launched = client.post("/api/rct/admin/dataset/launch", headers=admin_h)
+        assert launched.status_code == 200 and launched.json()["arms"] == {"NCCT": 3, "AI": 3, "REAL": 3}
+
+        reg = client.post("/api/rct/auth/register", json={
+            "username": "cloud_doc1", "display_name": "Cloud Doctor", "password": "cloud-doc-password"
+        })
+        assert reg.status_code == 201 and reg.json()["assigned_tasks"] == 1
+        doc_h = {"Authorization": "Bearer " + client.post("/api/rct/auth/login", json={
+            "username": "cloud_doc1", "password": "cloud-doc-password"
+        }).json()["token"]}
+
+        tid = client.get("/api/rct/tasks/next", headers=doc_h).json()["task"]["id"]
+        assert client.get(f"/api/rct/tasks/{tid}", headers=doc_h).status_code == 200
+        assert client.get(f"/api/rct/tasks/{tid}/volume", headers=doc_h).content[:4] == b"W4V1"
+        assert client.get(f"/api/rct/tasks/{tid}/volume/slice/0", headers=doc_h).status_code == 200
+        # Even single-slice fallback works without HDF5!
+        single = client.get(f"/api/rct/tasks/{tid}/images/NCCT/0", headers=doc_h)
+        assert single.status_code == 200 and single.content[:4] == b"RIFF"

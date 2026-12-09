@@ -120,6 +120,64 @@ def _metadata(path, manifest_arm=None, manifest_active=False):
         return None, None, None, f"Metadata unreadable: {str(exc)[:120]}"
 
 
+def _run_w4v_only_scan(now: int, w4v_root: Path, manifest_rows: list[dict]) -> tuple[int, int, set[str]]:
+    """Index pre-packed .w4v volumes directly from arm_manifest.csv without HDF5 files."""
+    discovered: set[str] = set()
+    scanned = 0
+    errors = 0
+    for item in manifest_rows:
+        filename = item["pack_filename"]
+        code = item["patient_code"]
+        center = item["center"]
+        fixed_arm = item["arm"]
+        label = item["label_type"]
+        expected_depth = item["depth"]
+        if len(code) > 80 or not code or not all(x.isalnum() or x in "_-" for x in code):
+            continue
+        discovered.add(filename)
+        w4v_candidate = w4v_root / volume_pack.w4v_filename(filename)
+        if w4v_candidate.is_file() and not w4v_candidate.is_symlink():
+            stat = w4v_candidate.stat()
+            file_size, mtime_ns = stat.st_size, stat.st_mtime_ns
+        else:
+            file_size, mtime_ns = 0, 0
+        with database() as c:
+            old = c.execute(
+                "SELECT id,file_size,mtime_ns,error,fixed_arm,label_type,center FROM rct_source_files WHERE filename=?",
+                (filename,),
+            ).fetchone()
+        if (old and old["file_size"] == file_size and old["mtime_ns"] == mtime_ns
+                and old["error"] is None and old["fixed_arm"] == fixed_arm
+                and old["label_type"] == label and old["center"] == center):
+            with database() as c:
+                c.execute("UPDATE rct_source_files SET missing=0,updated_at=? WHERE filename=?", (now, filename))
+            scanned += 1
+            continue
+        try:
+            w4v_path = volume_pack.resolve_w4v(filename, root=w4v_root)
+            header, _ = volume_pack.validate_w4v_for_arm(w4v_path, fixed_arm, expected_depth=expected_depth)
+            depth = int(header["depth"])
+            error = None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            depth = None
+            error = f"W4V unreadable: {str(exc)[:120]}"
+            errors += 1
+        with database(immediate=True) as c:
+            c.execute("""INSERT INTO rct_source_files
+              (filename,patient_code,center,depth,fixed_arm,label_type,spacing_xyz,file_size,mtime_ns,
+               error,first_seen,updated_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+              ON CONFLICT(filename) DO UPDATE SET
+               center=excluded.center,depth=excluded.depth,fixed_arm=excluded.fixed_arm,
+               label_type=excluded.label_type,file_size=excluded.file_size,
+               mtime_ns=excluded.mtime_ns,error=excluded.error,
+               missing=0,updated_at=excluded.updated_at""",
+              (filename, code, center, depth, fixed_arm, label, None, file_size, mtime_ns,
+               error, now, now))
+        scanned += 1
+    return scanned, errors, discovered
+
+
 def run_scan():
     if not _SCAN_LOCK.acquire(blocking=False):
         return False
@@ -128,15 +186,27 @@ def run_scan():
         with database(immediate=True) as c:
             c.execute("UPDATE rct_scan_state SET status='running',last_started=?,last_error=NULL WHERE id=1", (now,))
         root = h5_source.ROOT
+        syn_root = h5_source.SYN_ROOT
+        w4v_root = volume_pack.W4V_ROOT
+        manifest_rows = volume_pack.load_manifest_rows() if (w4v_root is not None and w4v_root.is_dir()) else []
+        filenames = h5_source.patient_files()
+        # Cloud W4V-only mode: no HDF5 files mounted; index directly from /packs_w4v + arm_manifest.csv.
+        if not filenames and w4v_root is not None and w4v_root.is_dir() and manifest_rows:
+            scanned, errors, discovered = _run_w4v_only_scan(now, w4v_root, manifest_rows)
+            with database(immediate=True) as c:
+                rows = c.execute("SELECT id,filename FROM rct_source_files WHERE missing=0").fetchall()
+                for row in rows:
+                    if row["filename"] not in discovered:
+                        c.execute("UPDATE rct_source_files SET missing=1,updated_at=? WHERE id=?", (now, row["id"]))
+                c.execute("""UPDATE rct_scan_state SET status='idle',scanned=?,errors=?,
+                             last_finished=?,last_error=NULL WHERE id=1""", (scanned, errors, int(time.time())))
+            return True
         if not root.is_dir():
             raise FileNotFoundError(f"HDF5 root is missing: {root}")
-        syn_root = h5_source.SYN_ROOT
         if syn_root is not None and not syn_root.is_dir():
             raise FileNotFoundError(f"Synthetic HDF5 root is missing: {syn_root}")
-        w4v_root = volume_pack.W4V_ROOT
-        arm_map = volume_pack.load_arm_manifest() if (w4v_root is not None and w4v_root.is_dir()) else {}
+        arm_map = {r["pack_filename"]: r["arm"] for r in manifest_rows}
         manifest_active = bool(arm_map)
-        filenames = h5_source.patient_files()
         discovered = set()
         scanned = 0
         errors = 0
@@ -244,7 +314,9 @@ def dataset_status(user=Depends(admin)):
           SUM(CASE WHEN error IS NOT NULL THEN 1 ELSE 0 END) AS unreadable
           FROM rct_source_files""").fetchone())
         status = study(c)["status"]
+    w4v_only = volume_pack.W4V_ROOT is not None and not h5_source.patient_files()
     return {"scan": state, "counts": counts, "study_status": status,
+            "mode": "w4v_only" if w4v_only else "hybrid",
             "root": str(h5_source.ROOT),
             "syn_root": str(h5_source.SYN_ROOT) if h5_source.SYN_ROOT is not None else None,
             "w4v_root": str(volume_pack.W4V_ROOT) if volume_pack.W4V_ROOT is not None else None}

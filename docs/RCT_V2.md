@@ -199,6 +199,19 @@ Pre-packing CLI:
       --output-dir /dataset/RCTs/data_w4v_isb_v4 \
       --workers 16 --quality 90
 
+### Cloud W4V-only deployment (no raw HDF5 required)
+
+Use `compose.cloud.yaml` on cloud servers to run both `/rct` and `/vtt` with only
+the pre-packed ~19 GB `data_w4v_isb_v4/` (containing `arm_manifest.csv` + `*.w4v`)
+and ~52 MB `vtt_pack/` (excluding `ground_truth_key.csv`), without uploading the
+681 GB raw HDF5 volumes. When `/packs` has no `.h5` files, `dataset_manager`
+automatically indexes directly from `/packs_w4v/arm_manifest.csv` + `*.w4v`, and
+all reader endpoints (`/volume`, `/volume/slice/{z}`, and single-slice fallback)
+serve strictly from `.w4v`.
+
+    docker compose -f compose.cloud.yaml config -q
+    docker compose -f compose.cloud.yaml up -d --build
+
 ## Remote reading performance: per-CASE progressive prefetch (HDF5 fallback)
 
 The reader viewer downloads the requested z/phase immediately, then prefetches
