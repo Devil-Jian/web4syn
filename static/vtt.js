@@ -25,16 +25,15 @@ async function api(path, opts = {}) {
   return res;
 }
 
+let vttRegistrationOpen = true;
 async function refreshVttQuota() {
   try {
     const res = await fetch("/api/vtt/auth/registration-info", { cache: "no-store" });
     if (!res.ok) return;
     const info = await res.json();
-    const hint = info.open
-      ? `医生名额：已注册 ${info.registered} / ${info.limit}，剩余 ${info.remaining} 个（注册即分固定任务）`
-      : `医生名额已满（${info.registered} / ${info.limit}），停止注册`;
-    document.getElementById("vttQuotaHint").textContent = hint;
-    document.getElementById("showRegisterBtn").disabled = !info.open;
+    vttRegistrationOpen = !!info.open;
+    const regOpen = !document.getElementById("registerForm").classList.contains("hidden");
+    document.getElementById("showRegisterBtn").classList.toggle("hidden", regOpen || !vttRegistrationOpen);
     const invWrap = document.getElementById("regInviteWrap");
     const invInput = document.getElementById("regInvite");
     invWrap.classList.toggle("hidden", !info.invite_code_required);
@@ -45,7 +44,7 @@ async function refreshVttQuota() {
 function toggleRegister(open) {
   document.getElementById("authCardTitle").textContent = open ? "医生注册" : "账号登录";
   document.getElementById("loginForm").classList.toggle("hidden", open);
-  document.getElementById("showRegisterBtn").classList.toggle("hidden", open);
+  document.getElementById("showRegisterBtn").classList.toggle("hidden", open || !vttRegistrationOpen);
   document.getElementById("registerForm").classList.toggle("hidden", !open);
   if (open) {
     document.getElementById("regMsg").textContent = "";
@@ -69,7 +68,7 @@ document.getElementById("registerForm").addEventListener("submit", async (e) => 
     const payload = {
       username: document.getElementById("regUser").value.trim(),
       display_name: document.getElementById("regName").value.trim(),
-      title: document.getElementById("regTitle").value.trim(),
+      title: "",
       password: pw,
     };
     const inv = document.getElementById("regInvite").value.trim();

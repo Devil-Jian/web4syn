@@ -40,15 +40,13 @@ async function api(path, {method="GET", body=null, binary=false, signal=null, ti
   return binary?response.blob():response.json();
 }
 function formData(form) { return Object.fromEntries(new FormData(form)); }
+let registrationOpen=true;
 async function refreshRegistrationQuota(){
   try{
     const info=await api("/auth/registration-info");
-    const quotaText=info.open
-      ?("医生名额：已注册 "+info.registered+" / "+info.limit+"，剩余 "+info.remaining+" 个（注册即领固定任务）")
-      :("医生名额已满（"+info.registered+" / "+info.limit+"），停止注册");
-    el("register-quota").textContent=quotaText;
-    el("registration-quota-hint").textContent=quotaText;
-    el("show-register").disabled=!info.open;
+    registrationOpen=!!info.open;
+    const panelOpen=!el("registration-panel").hidden;
+    visible("show-register",!panelOpen&&registrationOpen);
     const inviteWrap=el("register-invite-wrap");
     const inviteInput=el("registration-form").elements.invite_code;
     inviteWrap.hidden=!info.invite_code_required;
@@ -58,8 +56,7 @@ async function refreshRegistrationQuota(){
 function toggleRegistration(open){
   visible("registration-panel",open);
   visible("login-form",!open);
-  visible("show-register",!open);
-  visible("register-quota",!open);
+  visible("show-register",!open&&registrationOpen);
   if(open){el("registration-result").textContent="";refreshRegistrationQuota();}
 }
 el("show-register").onclick=()=>toggleRegistration(true);
