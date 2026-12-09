@@ -119,7 +119,7 @@ def load_arm_manifest(root: Path | None = None) -> dict[str, str]:
     return {row["pack_filename"]: row["arm"] for row in load_manifest_rows(root)}
 
 
-@functools.lru_cache(maxsize=2048)
+@functools.lru_cache(maxsize=64)
 def _read_header_cached(path_str: str, mtime_ns: int, size: int) -> tuple[dict, int, dict[int, list[tuple[int, int, int]]]]:
     with open(path_str, "rb") as f:
         prefix = f.read(8)
