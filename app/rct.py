@@ -923,32 +923,121 @@ def allocation_plan(patients, doctors, seed):
     if has_fixed:
         if not all(a in ARMS for a in fixed_arms):
             raise ValueError("All patients must have valid fixed_arm when manifest grouping is active")
-        by_arm = defaultdict(list)
+        # Stratify by (arm, disease) so every doctor gets exact arm balance AND exact disease balance.
+        by_arm_stratum = defaultdict(list)
+        arm_totals = Counter()
+        strata_set = set()
         for p in patients:
-            by_arm[p["fixed_arm"]].append(p)
-        for bucket in by_arm.values():
+            arm = p["fixed_arm"]
+            stratum = p.get("disease") or p.get("label_type") or ""
+            by_arm_stratum[(arm, stratum)].append(p)
+            arm_totals[arm] += 1
+            strata_set.add(stratum)
+        for bucket in by_arm_stratum.values():
             rng.shuffle(bucket)
-        arm_keys = list(ARMS)
-        rng.shuffle(arm_keys)
-        order = []
-        while any(by_arm.values()):
-            for arm in arm_keys:
-                if by_arm[arm]:
-                    order.append(by_arm[arm].pop())
+
+        n_docs = len(doctors)
         reader_counts = Counter()
         reader_arm = defaultdict(Counter)
+        reader_stratum = defaultdict(Counter)
+        reader_arm_stratum = defaultdict(Counter)
         per_reader = defaultdict(list)
-        arm_totals = Counter()
-        for patient in order:
-            arm = patient["fixed_arm"]
-            arm_totals[arm] += 1
-            choices = list(doctors)
-            rng.shuffle(choices)
-            person = min(choices, key=lambda r: (
-                reader_arm[r["id"]][arm], reader_counts[r["id"]]))
-            reader_counts[person["id"]] += 1
-            reader_arm[person["id"]][arm] += 1
-            per_reader[person["id"]].append((patient["id"], person["id"], arm))
+
+        # Phase 1: deal equal full shares of each (arm, stratum) to every doctor.
+        leftovers = []
+        for stratum in sorted(strata_set):
+            for arm in ARMS:
+                bucket = by_arm_stratum[(arm, stratum)]
+                full = len(bucket) // n_docs
+                if full:
+                    for doc in doctors:
+                        rid = doc["id"]
+                        for _ in range(full):
+                            patient = bucket.pop()
+                            reader_counts[rid] += 1
+                            reader_arm[rid][arm] += 1
+                            reader_stratum[rid][stratum] += 1
+                            reader_arm_stratum[rid][(arm, stratum)] += 1
+                            per_reader[rid].append((patient["id"], rid, arm))
+                for patient in bucket:
+                    leftovers.append((stratum, arm, patient))
+
+        # Phase 2: distribute remainders keeping exact per-reader disease AND arm quotas.
+        by_stratum_rem = defaultdict(list)
+        for stratum, arm, patient in leftovers:
+            by_stratum_rem[stratum].append((arm, patient))
+        rem_strata = list(by_stratum_rem.keys())
+        rng.shuffle(rem_strata)
+        arm_target_min = {arm: arm_totals[arm] // n_docs for arm in ARMS}
+        arm_target_max = {arm: (arm_totals[arm] + n_docs - 1) // n_docs for arm in ARMS}
+        rem_assigned = []  # [stratum, arm, pid, rid]
+        for stratum in rem_strata:
+            items = by_stratum_rem[stratum]
+            slots = []
+            q_s, r_s = divmod(len(items), n_docs)
+            for _ in range(q_s):
+                slots.extend(doc["id"] for doc in doctors)
+            if r_s:
+                extra_docs = list(doctors)
+                rng.shuffle(extra_docs)
+                extra_docs.sort(key=lambda r: (reader_counts[r["id"]], reader_stratum[r["id"]][stratum]))
+                slots.extend(doc["id"] for doc in extra_docs[:r_s])
+            rng.shuffle(items)
+            for arm, patient in items:
+                rng.shuffle(slots)
+                best_idx = min(
+                    range(len(slots)),
+                    key=lambda idx: (
+                        1 if reader_arm[slots[idx]][arm] >= arm_target_max[arm] else 0,
+                        reader_arm[slots[idx]][arm],
+                        reader_arm_stratum[slots[idx]][(arm, stratum)],
+                        reader_counts[slots[idx]],
+                    ),
+                )
+                rid = slots.pop(best_idx)
+                reader_counts[rid] += 1
+                reader_arm[rid][arm] += 1
+                reader_stratum[rid][stratum] += 1
+                reader_arm_stratum[rid][(arm, stratum)] += 1
+                rem_assigned.append([stratum, arm, patient["id"], rid])
+
+        # Exact same-stratum arm swap repair: preserves exact disease counts while fixing any ±1 arm drift.
+        for _ in range(len(rem_assigned) * 2 + 1):
+            over = next(
+                ((doc["id"], a) for doc in doctors for a in ARMS if reader_arm[doc["id"]][a] > arm_target_max[a]),
+                None,
+            )
+            if over is None:
+                break
+            rid_hi, arm_hi = over
+            swapped = False
+            for a_idx, rec_a in enumerate(rem_assigned):
+                if rec_a[3] != rid_hi or rec_a[1] != arm_hi:
+                    continue
+                st = rec_a[0]
+                for b_idx, rec_b in enumerate(rem_assigned):
+                    if rec_b[0] != st or rec_b[3] == rid_hi:
+                        continue
+                    rid_lo, arm_lo = rec_b[3], rec_b[1]
+                    if arm_lo == arm_hi:
+                        continue
+                    if (reader_arm[rid_hi][arm_lo] < arm_target_max[arm_lo]
+                            and reader_arm[rid_lo][arm_hi] < arm_target_max[arm_hi]):
+                        rec_a[3], rec_b[3] = rid_lo, rid_hi
+                        reader_arm[rid_hi][arm_hi] -= 1
+                        reader_arm[rid_hi][arm_lo] += 1
+                        reader_arm[rid_lo][arm_lo] -= 1
+                        reader_arm[rid_lo][arm_hi] += 1
+                        swapped = True
+                        break
+                if swapped:
+                    break
+            if not swapped:
+                break
+
+        for stratum, arm, pid, rid in rem_assigned:
+            per_reader[rid].append((pid, rid, arm))
+
         now = int(time.time())
         results = []
         for reader_id in sorted(per_reader):
@@ -1004,7 +1093,11 @@ def randomize(payload: RandomizationRequest, user=Depends(admin)):
         require_draft(c)
         if c.execute("SELECT 1 FROM rct_tasks LIMIT 1").fetchone():
             raise HTTPException(409, "Randomization is immutable and already exists")
-        patients = [dict(x) for x in c.execute("SELECT id,center,fixed_arm FROM rct_patients ORDER BY id")]
+        patients = [dict(x) for x in c.execute("SELECT id,center,fixed_arm,pack_filename FROM rct_patients ORDER BY id")]
+        disease_map = volume_pack.load_disease_map()
+        for p in patients:
+            if p.get("pack_filename") in disease_map:
+                p["disease"] = disease_map[p["pack_filename"]]
         doctors = [dict(x) for x in c.execute(
             "SELECT id,level FROM rct_users WHERE role='reader' AND enabled=1 ORDER BY id")]
         # Auto-indexed datasets require an explicitly frozen cohort.

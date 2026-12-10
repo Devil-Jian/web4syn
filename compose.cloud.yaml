@@ -19,6 +19,7 @@ services:
     environment:
       WEB4SYN_DATA: /app/data
       WEB4SYN_W4V_PACKS_ROOT: /packs_w4v
+      WEB4SYN_W4V_MANIFEST_PATH: ${WEB4SYN_W4V_MANIFEST_PATH:-/app/app/arm_manifest_1080.csv}
       WEB4SYN_VTT_PACK_DIR: /vtt_pack
       WEB4SYN_RCT_ADMIN_PASSWORD: ${WEB4SYN_RCT_ADMIN_PASSWORD:?Set_a_12_character_or_longer_admin_password_in_dot_env}
       WEB4SYN_REGISTER_CODE: ${WEB4SYN_REGISTER_CODE:-}

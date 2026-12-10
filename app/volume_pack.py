@@ -73,13 +73,24 @@ def resolve_w4v(pack_filename: str, root: Path | None = None) -> Path:
     return path
 
 
-def load_manifest_rows(root: Path | None = None) -> list[dict]:
-    """Load validated rows from arm_manifest.csv under W4V root (mtime-cached)."""
+def resolve_manifest_path(root: Path | None = None) -> Path | None:
+    """Resolve arm manifest CSV path (WEB4SYN_W4V_MANIFEST_PATH overrides <W4V_ROOT>/arm_manifest.csv)."""
+    if root is None:
+        override = os.getenv("WEB4SYN_W4V_MANIFEST_PATH", "").strip()
+        if override:
+            p = Path(override).resolve()
+            return p if p.is_file() and not p.is_symlink() else None
     base = W4V_ROOT if root is None else root
     if base is None:
-        return []
+        return None
     manifest = base / "arm_manifest.csv"
-    if not manifest.is_file() or manifest.is_symlink():
+    return manifest if manifest.is_file() and not manifest.is_symlink() else None
+
+
+def load_manifest_rows(root: Path | None = None) -> list[dict]:
+    """Load validated rows from the configured arm manifest CSV (mtime-cached)."""
+    manifest = resolve_manifest_path(root)
+    if manifest is None:
         return []
     stat = manifest.stat()
     key = str(manifest)
@@ -100,6 +111,7 @@ def load_manifest_rows(root: Path | None = None) -> list[dict]:
             code = (row.get("patient_code") or Path(fn).stem).strip()
             center = (row.get("center") or "GX").strip() or "GX"
             label = (row.get("label_type") or row.get("tri_class") or "").strip() or None
+            disease = (row.get("disease") or "").strip() or None
             depth_raw = (row.get("depth") or "").strip()
             depth = int(depth_raw) if depth_raw else None
             rows.append({
@@ -108,6 +120,7 @@ def load_manifest_rows(root: Path | None = None) -> list[dict]:
                 "center": center,
                 "arm": arm,
                 "label_type": label,
+                "disease": disease,
                 "depth": depth,
             })
     _MANIFEST_CACHE[key] = (stat.st_mtime_ns, stat.st_size, rows)
@@ -115,8 +128,17 @@ def load_manifest_rows(root: Path | None = None) -> list[dict]:
 
 
 def load_arm_manifest(root: Path | None = None) -> dict[str, str]:
-    """Load filename -> arm mapping from arm_manifest.csv under W4V root."""
+    """Load filename -> arm mapping from the active arm manifest."""
     return {row["pack_filename"]: row["arm"] for row in load_manifest_rows(root)}
+
+
+def load_disease_map(root: Path | None = None) -> dict[str, str]:
+    """Load filename -> disease mapping from the active arm manifest."""
+    return {
+        row["pack_filename"]: row["disease"]
+        for row in load_manifest_rows(root)
+        if row.get("disease")
+    }
 
 
 @functools.lru_cache(maxsize=64)
