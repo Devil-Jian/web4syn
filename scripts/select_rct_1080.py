@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Deterministic stratified selection of 1,080 RCT cases (9 readers x 120 cases).
+"""Deterministic stratified selection of 1,080 pre-op RCT cases (9 readers x 120 cases).
 
-Preserves each patient's pre-packed arm in arm_manifest.csv and enforces exact
-3-arm x 9-reader divisibility across every disease stratum while balancing
-age, sex, and liver_postop across NCCT / AI / REAL arms.
+Excludes all liver post-op cases (liver_postop=1), preserves each patient's
+pre-packed arm in arm_manifest.csv, keeps exact 3-arm balance (360/arm) and
+exact per-reader tri-class balance (28 malignant, 46 benign, 46 normal = 120),
+and balances age and sex across NCCT / AI / REAL arms.
 """
 from __future__ import annotations
 
@@ -16,36 +17,44 @@ from pathlib import Path
 
 ARMS = ("NCCT", "AI", "REAL")
 PER_ARM_QUOTA = {
-    "HCC": 72,       # 216 total -> 24 / reader
-    "转移瘤": 39,    # 117 total -> 13 / reader
-    "ICC": 9,        #  27 total ->  3 / reader
-    "肝囊肿": 69,    # 207 total -> 23 / reader
+    "HCC": 36,       # 108 total -> 12 / reader
+    "转移瘤": 40,    # 120 total -> 13-14 / reader (all 252 malignant -> exact 28 / reader)
+    "ICC": 8,        #  24 total ->  2-3 / reader
+    "肝囊肿": 87,    # 261 total -> 29 / reader
     "血管瘤": 39,    # 117 total -> 13 / reader
     "其他良性": 12,  #  36 total ->  4 / reader
-    "正常": 120,     # 360 total -> 40 / reader
+    "正常": 138,     # 414 total -> 46 / reader
 }
 
 
+def _is_liver_postop(row: dict) -> bool:
+    return (row.get("liver_postop") or "").strip() in ("1", "是", "True", "true")
+
+
 def _arm_imbalance_score(selected: list[dict]) -> float:
-    """Lower is better: penalize arm differences in age mean, male rate, and postop rate."""
+    """Lower is better: penalize arm differences in age mean, age std, and male rate."""
     by_arm = {a: [r for r in selected if r["arm"] == a] for a in ARMS}
     ages = []
+    age_stds = []
     males = []
-    postops = []
     for a in ARMS:
         rows = by_arm[a]
         valid_ages = [float(r["age"]) for r in rows if r.get("age")]
         ages.append(statistics.mean(valid_ages) if valid_ages else 0.0)
+        age_stds.append(statistics.stdev(valid_ages) if len(valid_ages) > 1 else 0.0)
         males.append(sum(1 for r in rows if r.get("sex") == "M") / len(rows))
-        postops.append(sum(1 for r in rows if r.get("liver_postop") in ("1", "是", "True", "true")) / len(rows))
-    return (max(ages) - min(ages)) * 1.0 + (max(males) - min(males)) * 100.0 + (max(postops) - min(postops)) * 120.0
+    return (max(ages) - min(ages)) * 2.0 + (max(age_stds) - min(age_stds)) * 0.5 + (max(males) - min(males)) * 120.0
 
 
-def select_1080(src_manifest: Path, out_manifest: Path, base_seed: int = 20261210, trials: int = 300) -> list[dict]:
+def select_1080(src_manifest: Path, out_manifest: Path, base_seed: int = 20261218, trials: int = 500) -> list[dict]:
     with src_manifest.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
         fieldnames = list(reader.fieldnames or [])
-        rows = list(reader)
+        all_rows = list(reader)
+
+    rows = [r for r in all_rows if not _is_liver_postop(r)]
+    excluded_postop = len(all_rows) - len(rows)
+    print(f"Source pool: {len(all_rows)} cases -> excluded {excluded_postop} liver_postop -> {len(rows)} pre-op candidates")
 
     buckets: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in rows:
@@ -109,7 +118,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", type=Path, default=Path("/dataset/RCTs/data_w4v_isb_v4/arm_manifest.csv"))
     ap.add_argument("--out", type=Path, default=Path("/tmp/web4syn/app/arm_manifest_1080.csv"))
-    ap.add_argument("--seed", type=int, default=20261210)
+    ap.add_argument("--seed", type=int, default=20261218)
     args = ap.parse_args()
     select_1080(args.src, args.out, base_seed=args.seed)
 
